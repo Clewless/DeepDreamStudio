@@ -15,6 +15,13 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_APP_MODULES = (
+    {path.relative_to(_REPO_ROOT).as_posix() for path in (_REPO_ROOT / "app").glob("*.py")}
+    if (_REPO_ROOT / "app").is_dir()
+    else set()
+)
+
 REQUIRED_FILES = {
     "Launch.bat",
     "Launch.sh",
@@ -30,35 +37,13 @@ REQUIRED_FILES = {
     "requirements-cuda.txt",
     "requirements-dev.txt",
     "constraints-runtime.txt",
-    "app/__init__.py",
-    "app/bootstrap.py",
-    "app/check_deps.py",
-    "app/deepdream.py",
-    "app/dream_engine.py",
-    "app/gui.py",
-    "app/gui_classifier.py",
-    "app/gui_export.py",
-    "app/gui_helpers.py",
-    "app/gui_job.py",
-    "app/gui_layers.py",
-    "app/gui_playback.py",
-    "app/gui_process.py",
-    "app/gui_video.py",
-    "app/gui_viewer.py",
-    "app/gui_widgets.py",
-    "app/imagenet_categories.py",
-    "app/media_io.py",
-    "app/model_data.py",
-    "app/models.py",
-    "app/protocol.py",
-    "app/settings.py",
     "tests/conftest.py",
     "docs/images/example-before-after.jpg",
     "docs/images/gui-result.png",
     "docs/architecture.md",
     "scripts/release_bundle.py",
     "scripts/smoke_installed.py",
-}
+} | _APP_MODULES
 
 
 def build_bundle(sdist: Path, destination: Path) -> Path:

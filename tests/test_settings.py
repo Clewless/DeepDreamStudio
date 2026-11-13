@@ -46,6 +46,31 @@ def test_save_and_load_round_trip(tmp_path, monkeypatch) -> None:
     assert "unknown" not in json.loads(path.read_text(encoding="utf-8"))
 
 
+def test_save_and_load_persists_multi_layer_and_video_preset(tmp_path, monkeypatch) -> None:
+    _settings_file(tmp_path, monkeypatch)
+    payload = dict(settings_module.DEFAULTS)
+    payload.update(
+        {
+            "layer_mode": "Multi-Layer",
+            "custom_layers": "features.15,features.22",
+            "video_quality": "Custom",
+            "video_quality_preset": "Lossless",
+            "video_crf": 14,
+            "single_image_octaves": 4,
+        }
+    )
+
+    assert settings_module.save_settings(payload)
+    loaded = settings_module.load_settings()
+
+    assert loaded["layer_mode"] == "Multi-Layer"
+    assert loaded["custom_layers"] == "features.15,features.22"
+    assert loaded["video_quality"] == "Custom"
+    assert loaded["video_quality_preset"] == "Lossless"
+    assert loaded["video_crf"] == 14
+    assert loaded["single_image_octaves"] == 4
+
+
 def test_load_settings_survives_corrupt_file(tmp_path, monkeypatch) -> None:
     path = _settings_file(tmp_path, monkeypatch)
     path.write_text("{not json", encoding="utf-8")

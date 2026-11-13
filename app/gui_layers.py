@@ -19,6 +19,7 @@ from .gui_widgets import (
     TEXT_DIM,
     TEXT_LABEL,
     TEXT_MAIN,
+    WARNING,
     ModernButton,
     ModernEntry,
     ModernFont,
@@ -117,6 +118,7 @@ class LayerPanelMixin:
     _layer_var: tk.StringVar
     _layer_mode_var: tk.StringVar
     _custom_layers_var: tk.StringVar
+    _guidance_mode_var: tk.StringVar
     _layer_menu: Any
     _custom_layers_entry: Any
     _layer_mode_seg: Any
@@ -124,6 +126,7 @@ class LayerPanelMixin:
     _layer_chips_container: Any
     _single_layer_frame: Any
     _multi_layer_frame: Any
+    _layer_guidance_note: Any
 
     def _init_layer_state(self) -> None:
         """Create the layer-selection variables, traces, and widget handles."""
@@ -134,6 +137,7 @@ class LayerPanelMixin:
         self._layer_chips_container = None
         self._single_layer_frame = None
         self._multi_layer_frame = None
+        self._layer_guidance_note = None
         self._layer_mode_var = tk.StringVar(value="Single Layer")
         self._custom_layers_var = tk.StringVar(value="")
         self._custom_layers_var.trace_add("write", self._on_custom_layers_var_changed)
@@ -174,14 +178,7 @@ class LayerPanelMixin:
             variable=self._layer_var,
             values=layer_display_list(_init_model_key),
             command=self._on_single_layer_select,
-            fg_color=BG_PANEL,
-            button_color=ACCENT,
-            button_hover_color=ACCENT_HOVER,
-            dropdown_fg_color=BG_CARD,
-            dropdown_hover_color=BORDER,
             font=ModernFont(family="Segoe UI", size=12),
-            text_color=TEXT_MAIN,
-            height=34,
         )
         self._layer_menu.grid(row=0, column=0, sticky="ew")
         Tooltip(
@@ -266,13 +263,23 @@ class LayerPanelMixin:
             border_color=BORDER,
             text_color=TEXT_MAIN,
             font=ModernFont(family="Segoe UI", size=10),
-            height=26,
         )
         self._custom_layers_entry.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         Tooltip(
             self._custom_layers_entry,
             "Direct layer input: comma-separated list of layer names. Auto-syncs with badges above.",
         )
+
+        self._layer_guidance_note = ModernLabel(
+            layer_card,
+            text="",
+            font=ModernFont(family="Segoe UI", size=10),
+            text_color=TEXT_DIM,
+            wraplength=245,
+            justify="left",
+        )
+        self._layer_guidance_note.grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
+        self._layer_guidance_note.grid_remove()
 
     # Multi-layer management (integrated in-window)
 
@@ -300,6 +307,7 @@ class LayerPanelMixin:
     def _on_custom_layers_var_changed(self, *args):
         if self._layer_chips_container is not None:
             self._refresh_layer_chips()
+        self._update_layer_guidance_note()
 
     def _toggle_layer(self, key):
         if self._proc and self._proc.poll() is None:
@@ -361,6 +369,39 @@ class LayerPanelMixin:
                 self._multi_layer_frame.grid_remove()
             if self._single_layer_frame is not None:
                 self._single_layer_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+        self._update_layer_guidance_note()
+
+    def _update_layer_guidance_note(self):
+        guidance_var = getattr(self, "_guidance_mode_var", None)
+        is_target_class = guidance_var is not None and guidance_var.get() == "Target Class"
+        mode = self._layer_mode_var.get()
+        if self._layer_menu is not None:
+            self._layer_menu.configure(
+                state="disabled" if (is_target_class and mode != "Multi-Layer") else "readonly"
+            )
+        if self._layer_guidance_note is None:
+            return
+        if not is_target_class:
+            self._layer_guidance_note.grid_remove()
+            return
+        if mode == "Multi-Layer":
+            has_custom = bool(self._custom_layers_var.get().strip())
+            if has_custom:
+                note = "Target Class active: selected layers are combined with class optimization."
+            else:
+                note = (
+                    "Target Class active: select layers above to combine them, "
+                    "or leave empty for pure class optimization."
+                )
+            color = TEXT_DIM
+        else:
+            note = (
+                "Target Class uses classifier logits alone; single-layer dropdown is inactive. "
+                "Switch to Multi-Layer to combine layers."
+            )
+            color = WARNING
+        self._layer_guidance_note.configure(text=note, text_color=color)
+        self._layer_guidance_note.grid(row=2, column=0, sticky="w", padx=10, pady=(0, 8))
 
     def _refresh_layer_chips(self):
         if self._layer_chips_container is None:

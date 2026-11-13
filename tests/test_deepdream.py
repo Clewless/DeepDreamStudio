@@ -21,6 +21,8 @@ import torchvision.models as models
 from PIL import Image
 
 import app.deepdream as deepdream
+from app import dream_engine, media_io
+from app import models as app_models
 from app.protocol import EV_ERROR, EV_PID, format_event
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -314,7 +316,7 @@ class TestDeepDream(unittest.TestCase):
         model._transform_input = lambda x: x * 2.0  # type: ignore[assignment]
         model.block = torch.nn.Identity()
         x = torch.randn(1, 3, 8, 8)
-        acts = deepdream._forward_googlenet(model, x, {"block"})
+        acts = app_models._forward_googlenet(model, x, {"block"})
         self.assertTrue(torch.equal(acts["block"], x * 2.0))
 
     def test_run_to_layers_no_transform_when_disabled(self):
@@ -322,7 +324,7 @@ class TestDeepDream(unittest.TestCase):
         model = torch.nn.Module()
         model.block = torch.nn.Identity()
         x = torch.randn(1, 3, 8, 8)
-        acts = deepdream._forward_googlenet(model, x, {"block"})
+        acts = app_models._forward_googlenet(model, x, {"block"})
         self.assertTrue(torch.equal(acts["block"], x))
 
     def test_run_to_layers_missing_layer_raises(self):
@@ -341,7 +343,7 @@ class TestDeepDream(unittest.TestCase):
         head_mock = mock.Mock(side_effect=AssertionError("classifier must not run"))
         model.classifier.forward = head_mock
         with self.assertRaises(RuntimeError):
-            deepdream._forward_googlenet(model, x, {"not_a_layer"})
+            app_models._forward_googlenet(model, x, {"not_a_layer"})
         head_mock.assert_not_called()
 
     def test_run_to_layers_skips_post_trunk_children(self):
@@ -356,7 +358,7 @@ class TestDeepDream(unittest.TestCase):
         x = torch.randn(1, 3, 8, 8)
         aux_mock = mock.Mock(side_effect=AssertionError("aux_head must not run"))
         model.aux_head.forward = aux_mock  # type: ignore[method-assign]
-        acts = deepdream._forward_googlenet(model, x, {"block_b"})
+        acts = app_models._forward_googlenet(model, x, {"block_b"})
         self.assertEqual(list(acts), ["block_b"])
         aux_mock.assert_not_called()
 
@@ -372,7 +374,7 @@ class TestDeepDream(unittest.TestCase):
         x = torch.randn(1, 3, 8, 8)
         aux_mock = mock.Mock(return_value=torch.randn(1, 1000))
         model.aux1.forward = aux_mock
-        acts = deepdream._forward_googlenet(model, x, {"block_b"})
+        acts = app_models._forward_googlenet(model, x, {"block_b"})
         self.assertIn("block_b", acts)
         aux_mock.assert_not_called()
 
@@ -720,22 +722,22 @@ class TestDeepDream(unittest.TestCase):
 
     def test_octave_truncation_note(self):
         # Auto mode and exact fits never warrant a note.
-        self.assertIsNone(deepdream.octave_truncation_note(0, 3, 1.4))
-        self.assertIsNone(deepdream.octave_truncation_note(3, 3, 1.4))
+        self.assertIsNone(dream_engine.octave_truncation_note(0, 3, 1.4))
+        self.assertIsNone(dream_engine.octave_truncation_note(3, 3, 1.4))
         # Image too small (MIN_OCTAVE_SIZE): the classic message.
-        note = deepdream.octave_truncation_note(3, 1, 1.4)
+        note = dream_engine.octave_truncation_note(3, 1, 1.4)
         assert note is not None
         self.assertIn("image too small", note)
         self.assertIn("running 1 instead", note)
         # Only the MAX_OCTAVES cap binds: must say "capped", not "too small".
-        note = deepdream.octave_truncation_note(
-            deepdream.MAX_OCTAVES + 10, deepdream.MAX_OCTAVES, 1.01
+        note = dream_engine.octave_truncation_note(
+            dream_engine.MAX_OCTAVES + 10, dream_engine.MAX_OCTAVES, 1.01
         )
         assert note is not None
         self.assertIn("capped", note)
         self.assertNotIn("too small", note)
         # Cap and image size bind together.
-        note = deepdream.octave_truncation_note(deepdream.MAX_OCTAVES + 10, 5, 1.4)
+        note = dream_engine.octave_truncation_note(dream_engine.MAX_OCTAVES + 10, 5, 1.4)
         assert note is not None
         self.assertIn("exceeds the", note)
         self.assertNotIn("too small", note)
@@ -743,16 +745,18 @@ class TestDeepDream(unittest.TestCase):
     def test_octave_truncation_note_auto_capped(self):
         # Auto mode near octave-scale 1.0: the MAX_OCTAVES cap stops the pyramid
         # short of the ~250px base octave, so a note must explain it.
-        note = deepdream.octave_truncation_note(0, deepdream.MAX_OCTAVES, 1.0001, auto_capped=True)
+        note = dream_engine.octave_truncation_note(
+            0, dream_engine.MAX_OCTAVES, 1.0001, auto_capped=True
+        )
         assert note is not None
         self.assertIn("capped", note)
-        self.assertIn(f"running {deepdream.MAX_OCTAVES} instead", note)
+        self.assertIn(f"running {dream_engine.MAX_OCTAVES} instead", note)
         # Capped AND the image can't fit the full cap: say both.
-        note = deepdream.octave_truncation_note(0, 5, 1.4, auto_capped=True)
+        note = dream_engine.octave_truncation_note(0, 5, 1.4, auto_capped=True)
         assert note is not None
         self.assertIn("can't fit", note)
         # Auto without the cap still warrants no note.
-        self.assertIsNone(deepdream.octave_truncation_note(0, 3, 1.4, auto_capped=False))
+        self.assertIsNone(dream_engine.octave_truncation_note(0, 3, 1.4, auto_capped=False))
 
     def test_deepdream_auto_cap_note(self):
         # A near-1.0 octave-scale in auto mode wants far more than MAX_OCTAVES
@@ -774,7 +778,7 @@ class TestDeepDream(unittest.TestCase):
                 device=self.device,
             )
         self.assertIn("capped", buf.getvalue())
-        self.assertIn(f"running {deepdream.MAX_OCTAVES} instead", buf.getvalue())
+        self.assertIn(f"running {dream_engine.MAX_OCTAVES} instead", buf.getvalue())
 
     def test_plan_octaves(self):
         # Small image, auto mode: single octave.
@@ -792,20 +796,20 @@ class TestDeepDream(unittest.TestCase):
         # octave_scale just above 1.0 makes the auto formula want ~N/ln(scale)
         # octaves (1.0001 on a 4000px image -> ~27k), which would build a
         # multi-thousand-tensor pyramid and OOM. It must be capped instead.
-        self.assertEqual(deepdream.plan_octaves(4000, 4000, 0, 1.01), deepdream.MAX_OCTAVES)
+        self.assertEqual(deepdream.plan_octaves(4000, 4000, 0, 1.01), dream_engine.MAX_OCTAVES)
         self.assertEqual(
             deepdream.plan_octaves(4000, 4000, 0, 1.0001),
-            deepdream.MAX_OCTAVES,
+            dream_engine.MAX_OCTAVES,
         )
         self.assertEqual(
             deepdream.plan_octaves(4000, 4000, 0, 1.0000001),
-            deepdream.MAX_OCTAVES,
+            dream_engine.MAX_OCTAVES,
         )
         # Explicit requests are capped too, so a huge --octaves with a near-1.0
         # scale cannot OOM; the "running N instead" note tells the user.
         self.assertEqual(
             deepdream.plan_octaves(4000, 4000, 5000, 1.0001),
-            deepdream.MAX_OCTAVES,
+            dream_engine.MAX_OCTAVES,
         )
         # Normal scales are unaffected (cap never binds).
         self.assertEqual(deepdream.plan_octaves(4000, 4000, 0, 1.4), 9)
@@ -1390,7 +1394,7 @@ class TestGuidedAndVideoFeatures(unittest.TestCase):
 
     def test_tensor_pil_roundtrip(self):
         t = torch.rand(1, 3, 32, 32)
-        pil = deepdream.tensor_to_pil(t)
+        pil = media_io.tensor_to_pil(t)
         self.assertIsInstance(pil, Image.Image)
         t_back = deepdream.pil_to_tensor(pil)
         self.assertEqual(t_back.shape, t.shape)
@@ -2099,7 +2103,7 @@ class TestOctaveAndScaleValidation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     deepdream.plan_octaves(400, 400, 0, bad)
                 with self.assertRaises(ValueError):
-                    deepdream.auto_octave_count(400, bad)
+                    dream_engine.auto_octave_count(400, bad)
 
 
 class TestFrameStorageUtilities(unittest.TestCase):
@@ -2404,7 +2408,7 @@ class TestOfflineWeights(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.manual_seed(0)
-        cls.model = deepdream.build_googlenet("cpu", weights=False)
+        cls.model = app_models.build_googlenet("cpu", weights=False)
 
     def test_activations_have_the_documented_shape(self):
         acts = deepdream.run_to_layers(
@@ -2529,6 +2533,16 @@ class TestResumeCompatibility(unittest.TestCase):
         self.assertEqual(deepdream.resume_mismatches(saved, {"target_class": None}), [])
         self.assertEqual(len(deepdream.resume_mismatches(saved, {"target_class": 130})), 1)
         self.assertEqual(deepdream.resume_mismatches({}, {"target_class": 130}), [])
+
+    def test_resume_mismatches_catches_octaves_default_drift(self):
+        # Old metas do not record "octaves"; an exact-default match is fine,
+        # but a changed count must be rejected in either direction.
+        self.assertEqual(deepdream.resume_mismatches({}, {"octaves": 1}), [])
+        self.assertEqual(len(deepdream.resume_mismatches({"octaves": 3}, {"octaves": 1})), 1)
+        self.assertEqual(
+            len(deepdream.resume_mismatches({"model": "googlenet"}, {"octaves": 3})), 1
+        )
+        self.assertEqual(len(deepdream.resume_mismatches({"octaves": 1}, {"octaves": 3})), 1)
 
     def test_zoom_resume_with_same_settings_continues(self):
         self._zoom(2)
@@ -2899,6 +2913,132 @@ class TestPathLengthLimits(unittest.TestCase):
     def test_limit_is_not_above_the_platform_maximum(self):
         ceiling = {"win32": 260, "darwin": 1024}.get(sys.platform, 4096)
         self.assertLessEqual(deepdream.MAX_PATH, ceiling)
+
+
+class TestPhaseOneImprovements(unittest.TestCase):
+    """Tests for float32 zoom/rotate, multi-octave video/zoom, and RNG seeding."""
+
+    def test_apply_zoom_and_rotate_preserves_sub_uint8_precision(self):
+        # Two tensors differing by less than 1/255 in normalized space would
+        # collapse to identical values if quantized through PIL uint8.
+        t1 = torch.zeros(1, 3, 64, 64, dtype=torch.float32)
+        t2 = t1 + 1e-4
+        out1 = deepdream.apply_zoom_and_rotate(t1, zoom_scale=1.05, zoom_rot=0.0)
+        out2 = deepdream.apply_zoom_and_rotate(t2, zoom_scale=1.05, zoom_rot=0.0)
+        self.assertFalse(torch.equal(out1, out2))
+        self.assertAlmostEqual(float((out2 - out1).mean()), 1e-4, places=6)
+
+    def test_dream_zoom_animation_multi_octave_runs_pyramid_per_frame(self):
+        calls: list[tuple[int, int]] = []
+
+        def fake_step(
+            _model, _key, cur_img, _targets, _lr, _jitter, guide_features=None, target_class=None
+        ):
+            calls.append((cur_img.shape[2], cur_img.shape[3]))
+            return cur_img, 1.0
+
+        with tempfile.TemporaryDirectory() as td:
+            frames_dir = os.path.join(td, "frames")
+            img = torch.zeros(1, 3, 256, 256)
+            with mock.patch.object(deepdream, "gradient_ascent", side_effect=fake_step):
+                deepdream.dream_zoom_animation(
+                    model=None,
+                    model_key="vgg16",
+                    img=img,
+                    targets=["features.15"],
+                    num_frames=2,
+                    iterations_per_frame=2,
+                    lr=0.02,
+                    jitter=0,
+                    zoom_scale=1.02,
+                    zoom_rot=0.0,
+                    device="cpu",
+                    out_path=None,
+                    frames_dir=frames_dir,
+                    octaves=2,
+                    octave_scale=1.4,
+                )
+            # 2 frames * 2 octaves * 2 iterations = 8 gradient ascent steps,
+            # alternating between the scaled-down octave and 256x256.
+            self.assertEqual(len(calls), 8)
+            self.assertLess(calls[0][0], 256)
+            self.assertEqual(calls[2], (256, 256))
+            meta = deepdream.read_video_frames_meta(frames_dir)
+            self.assertEqual(meta.get("octaves"), 2)
+            self.assertAlmostEqual(float(meta["octave_scale"]), 1.4)
+
+    def test_dream_zoom_animation_seeds_torch_rng(self):
+        with tempfile.TemporaryDirectory() as td:
+            frames_dir = os.path.join(td, "frames")
+            img = torch.zeros(1, 3, 64, 64)
+            with mock.patch.object(deepdream, "apply_seed", wraps=deepdream.apply_seed) as spy:
+                deepdream.dream_zoom_animation(
+                    model=None,
+                    model_key="googlenet",
+                    img=img,
+                    targets=["inception4c"],
+                    num_frames=1,
+                    iterations_per_frame=0,
+                    lr=0.02,
+                    jitter=0,
+                    zoom_scale=1.02,
+                    zoom_rot=0.0,
+                    device="cpu",
+                    out_path=None,
+                    frames_dir=frames_dir,
+                    seed=12345,
+                )
+                spy.assert_called_once_with(12345)
+
+    def test_cli_zoom_defaults_octaves_to_one_unless_explicit(self):
+        with tempfile.TemporaryDirectory() as td:
+            img_path = os.path.join(td, "in.png")
+            Image.new("RGB", (64, 64)).save(img_path)
+            ap = deepdream.build_cli_parser()
+            args_default = ap.parse_args([img_path, "--zoom", "--frames-only", "--out", td])
+            deepdream._resolve_and_validate_args(args_default)
+            self.assertEqual(args_default.octaves, 1)
+
+            args_explicit = ap.parse_args(
+                [img_path, "--zoom", "--octaves", "3", "--frames-only", "--out", td]
+            )
+            deepdream._resolve_and_validate_args(args_explicit)
+            self.assertEqual(args_explicit.octaves, 3)
+
+
+class TestRegressionFixes(unittest.TestCase):
+    def test_encode_frames_cli_rejects_non_mp4_output_file_without_creating_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            frames = os.path.join(td, "seq")
+            os.makedirs(frames)
+            Image.new("RGB", (32, 32), color=(10, 20, 30)).save(
+                os.path.join(frames, "frame_000001.png")
+            )
+            bad_out = os.path.join(td, "movie.mov")
+            args = deepdream.build_cli_parser().parse_args(
+                ["--encode-frames", frames, "--out", bad_out]
+            )
+            with self.assertRaisesRegex(SystemExit, r"\.mp4"):
+                deepdream._run_encode_frames_mode(args, 17, "medium")
+            self.assertFalse(os.path.exists(bad_out))
+
+    def test_write_video_frames_meta_casts_seed_to_int_and_preserves_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            d_str = os.path.join(td, "str_seed")
+            self.assertTrue(
+                deepdream.write_video_frames_meta(d_str, seed="42")  # type: ignore[arg-type]
+            )
+            self.assertEqual(deepdream.read_video_frames_meta(d_str)["seed"], 42)
+            self.assertIs(type(deepdream.read_video_frames_meta(d_str)["seed"]), int)
+
+            d_zero = os.path.join(td, "zero_seed")
+            self.assertTrue(deepdream.write_video_frames_meta(d_zero, seed=0))
+            self.assertEqual(deepdream.read_video_frames_meta(d_zero)["seed"], 0)
+
+            d_none = os.path.join(td, "none_seed")
+            self.assertTrue(deepdream.write_video_frames_meta(d_none, seed=None))
+            self.assertIn("seed", deepdream.read_video_frames_meta(d_none))
+            self.assertIsNone(deepdream.read_video_frames_meta(d_none)["seed"])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import pytest
 import torch
 from PIL import Image
 
-from app import deepdream
+from app import deepdream, media_io
 
 _ZOOM_KWARGS: dict[str, Any] = {
     "model": None,
@@ -355,7 +355,7 @@ def test_video_resume_of_complete_sequence_encodes_all_saved_frames(tmp_path: Pa
     output = tmp_path / "out.mp4"
 
     def publish_silent(temp_out: str, _source: str, final_out: str) -> str:
-        deepdream._publish_media(temp_out, final_out)
+        media_io.publish_media(temp_out, final_out)
         return final_out
 
     with (

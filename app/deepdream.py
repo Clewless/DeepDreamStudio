@@ -19,58 +19,60 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, NoReturn, cast
 
 import numpy as np
 import torch
 import torchvision.models as models
+import torchvision.transforms.functional as TF
 from PIL import Image
+from torchvision.transforms import InterpolationMode
 
 from . import __version__, dream_engine
-from .dream_engine import MAX_OCTAVES as MAX_OCTAVES
 from .dream_engine import (
     MIN_OCTAVE_SIZE,
     TARGET_BASE_SIZE,
     DreamCallbacks,
     GuideFeatures,
     plan_octaves,
+    resize,
     validate_input_size,
 )
-from .dream_engine import auto_octave_count as auto_octave_count
-from .dream_engine import octave_truncation_note as octave_truncation_note
-from .dream_engine import resize as resize
 from .media_io import (
     MEAN,
+    STD,
+    atomic_tmp_path,
     load_image,
     load_image_native_size,
     load_image_with_size,
     pil_to_tensor,
+    publish_media,
+    remove_stale_temps,
     resize_dims,
+    save_frame_atomic,
     save_image,
     save_preview_frame,
     tensor_to_np,
-    tensor_to_pil,
 )
-from .media_io import STD as STD
-from .media_io import atomic_tmp_path as _atomic_tmp_path
-from .media_io import load_pil_image as load_pil_image
-from .media_io import publish_media as _publish_media
-from .media_io import remove_stale_temps as _remove_stale_temps
-from .media_io import save_frame_atomic as _save_frame_atomic
 from .model_data import (
+    COMPLETE_SUFFIX,
+    ITERATION_FRAME_RE,
+    ITERATION_TEMP_RE,
     MAX_NAME_LEN,
     MIN_TORCH_VERSION,
     MODEL_MIN_SIZE,
+    SEQUENCE_TEMP_RE,
     VIDEO_EXTENSIONS,
+    VIDEO_FRAME_PATTERN,
     VIDEO_FRAMES_META,
     VIDEO_QUALITY_PRESETS,
-    build_systematic_video_name,
     filename_stem_error,
+    list_video_frames,
     read_video_frames_meta,
-    resolve_name_conflict,
     resume_mismatches,
+    suggest_video_name_from_meta,
     write_video_frames_meta,
 )
 from .models import (
@@ -82,8 +84,6 @@ from .models import (
     resolve_layer,
     run_to_layers,
 )
-from .models import _forward_googlenet as _forward_googlenet
-from .models import build_googlenet as build_googlenet
 from .protocol import (
     EV_DONE,
     EV_ERROR,
@@ -285,23 +285,28 @@ def apply_zoom_and_rotate(t, zoom_scale=1.03, zoom_rot=0.0, zoom_cx=0.5, zoom_cy
     for _name, _v in (("zoom_cx", cx), ("zoom_cy", cy)):
         if not math.isfinite(_v):
             raise ValueError(f"{_name} must be finite, got {_v}")
-    # A no-op zoom must not round-trip through PIL: the uint8 quantization
-    # error accumulates over dozens of animation frames.
+    # Operate directly in float32 tensor space so animation frames never
+    # accumulate 8-bit PIL quantization error across the feedback loop.
     if scale <= 1.0 and rot == 0.0:
         return t.detach().clone()
-    pil = tensor_to_pil(t)
-    w, h = pil.size
-    resample_bicubic = getattr(Image, "Resampling", Image).BICUBIC
-    resample_lanczos = getattr(Image, "Resampling", Image).LANCZOS
-    # Fill borders with the ImageNet mean color so rotation and out-of-bounds
-    # crops do not introduce high-contrast edges into the feedback loop.
-    fill_color = tuple(int(round(c * 255)) for c in MEAN)
+    out = t.detach()
+    squeeze = out.dim() == 3
+    if squeeze:
+        out = out.unsqueeze(0)
+    _, _, h, w = out.shape
+    # In normalized tensor space, (pixel - MEAN) / STD == 0.0 is the ImageNet
+    # mean color, so 0.0 fill avoids high-contrast border edges on rotation/crop.
     if scale > 1.0:
         nw = max(w + 1, int(round(w * scale)))
         nh = max(h + 1, int(round(h * scale)))
-        zoomed = pil.resize((nw, nh), resample_lanczos)
+        zoomed = resize(out, [nh, nw])
         if rot != 0.0:
-            zoomed = zoomed.rotate(rot, resample=resample_bicubic, fillcolor=fill_color)
+            zoomed = TF.rotate(
+                zoomed,
+                float(rot),
+                interpolation=InterpolationMode.BILINEAR,
+                fill=0.0,
+            )
         # Zoom toward the focal point (cx, cy) in normalized 0..1 coords; the
         # focal pixel stays put while the rest expands. cx=cy=0.5 is the legacy
         # center zoom. A focus outside [0, 1] composites onto a neutral
@@ -309,9 +314,9 @@ def apply_zoom_and_rotate(t, zoom_scale=1.03, zoom_rot=0.0, zoom_cx=0.5, zoom_cy
         left = int(round(float(cx) * (nw - w)))
         top = int(round(float(cy) * (nh - h)))
         if 0 <= left <= nw - w and 0 <= top <= nh - h:
-            pil = zoomed.crop((left, top, left + w, top + h))
+            out = zoomed[:, :, top : top + h, left : left + w].clone()
         else:
-            canvas = Image.new("RGB", (w, h), fill_color)
+            canvas = torch.zeros_like(out)
             # Overlap of the crop box with the scaled image, in scaled coords.
             sx0 = max(0, left)
             sy0 = max(0, top)
@@ -320,11 +325,31 @@ def apply_zoom_and_rotate(t, zoom_scale=1.03, zoom_rot=0.0, zoom_cx=0.5, zoom_cy
             if sx1 > sx0 and sy1 > sy0:
                 dx0 = sx0 - left
                 dy0 = sy0 - top
-                canvas.paste(zoomed.crop((sx0, sy0, sx1, sy1)), (dx0, dy0))
-            pil = canvas
+                canvas[:, :, dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = zoomed[
+                    :, :, sy0:sy1, sx0:sx1
+                ]
+            out = canvas
     elif rot != 0.0:
-        pil = pil.rotate(rot, resample=resample_bicubic, fillcolor=fill_color)
-    return pil_to_tensor(pil)
+        out = TF.rotate(
+            out,
+            float(rot),
+            interpolation=InterpolationMode.BILINEAR,
+            fill=0.0,
+        )
+    # Bilinear interpolation is in-range, but clamp to the valid normalized
+    # [0, 1] pixel range as float-rounding insurance.
+    lo = torch.tensor(
+        [-m / s for m, s in zip(MEAN, STD, strict=True)],
+        dtype=out.dtype,
+        device=out.device,
+    ).view(1, 3, 1, 1)
+    hi = torch.tensor(
+        [(1.0 - m) / s for m, s in zip(MEAN, STD, strict=True)],
+        dtype=out.dtype,
+        device=out.device,
+    ).view(1, 3, 1, 1)
+    out = torch.max(torch.min(out, hi), lo)
+    return out.squeeze(0) if squeeze else out
 
 
 def get_imagenet_categories():
@@ -640,28 +665,15 @@ def clear_video_frames(frames_dir, entries=None) -> None:
             ) from exc
 
 
-# Iteration frames written by single-image --frames/--timelapse runs.
-_STALE_FRAME_RE = re.compile(r"^o\d+_i\d+\.png$", re.IGNORECASE)
-# Sequential per-frame filenames written by zoom/video generation when a
-# frames dir is given. Kept distinct from the single-image `o{oct}_i{iter}`
-# timelapse pattern so the two encoders can tell their inputs apart.
-VIDEO_FRAME_PATTERN = re.compile(r"^frame_(\d+)\.png$", re.IGNORECASE)
-# Atomic-save temps from an interrupted frame or metadata write.
-_SEQUENCE_TEMP_RE = re.compile(r"^\.frame_\d+\.tmp\.png$", re.IGNORECASE)
 _SEQUENCE_TEMP_NAMES = (VIDEO_FRAMES_META + ".tmp",)
-# Atomic-save temps from an iteration-frame write (save_image -> publish_media)
-# and their `.complete` sidecars. A temp with its sidecar is a finished output
-# a locked destination kept from being published, so it must survive cleanup.
-_ITERATION_TEMP_RE = re.compile(r"^o\d+_i\d+\.png\.p\d+\.tmp(?:\.complete)?$", re.IGNORECASE)
-_COMPLETE_SUFFIX = ".complete"
 
 
 def is_sequence_file(name: str) -> bool:
     """True for the files this app writes into a --frames-dir."""
     return (
         VIDEO_FRAME_PATTERN.match(name) is not None
-        or _STALE_FRAME_RE.match(name) is not None
-        or _ITERATION_TEMP_RE.match(name) is not None
+        or ITERATION_FRAME_RE.match(name) is not None
+        or ITERATION_TEMP_RE.match(name) is not None
         or name == VIDEO_FRAMES_META
     )
 
@@ -675,13 +687,13 @@ def _is_preserved_output(name: str, frames_dir: str | os.PathLike) -> bool:
     cleanup does; a sidecar whose temp is already gone is stale, not a
     recovery candidate.
     """
-    if name.lower().endswith(_COMPLETE_SUFFIX):
-        base = name[: -len(_COMPLETE_SUFFIX)]
-        return _ITERATION_TEMP_RE.match(base) is not None and os.path.exists(
+    if name.lower().endswith(COMPLETE_SUFFIX):
+        base = name[: -len(COMPLETE_SUFFIX)]
+        return ITERATION_TEMP_RE.match(base) is not None and os.path.exists(
             os.path.join(frames_dir, base)
         )
-    return _ITERATION_TEMP_RE.match(name) is not None and os.path.exists(
-        os.path.join(frames_dir, name + _COMPLETE_SUFFIX)
+    return ITERATION_TEMP_RE.match(name) is not None and os.path.exists(
+        os.path.join(frames_dir, name + COMPLETE_SUFFIX)
     )
 
 
@@ -689,8 +701,8 @@ def _is_sweepable_temp(name: str) -> bool:
     """True for names the temp sweep considers (a preserved pair is still skipped)."""
     return (
         name in _SEQUENCE_TEMP_NAMES
-        or _SEQUENCE_TEMP_RE.match(name) is not None
-        or _ITERATION_TEMP_RE.match(name) is not None
+        or SEQUENCE_TEMP_RE.match(name) is not None
+        or ITERATION_TEMP_RE.match(name) is not None
     )
 
 
@@ -711,7 +723,7 @@ def remove_sequence_temps(frames_dir: str | os.PathLike | None) -> None:
         if not _is_sweepable_temp(name):
             continue
         if _is_preserved_output(name, frames_dir):
-            if not name.lower().endswith(_COMPLETE_SUFFIX):
+            if not name.lower().endswith(COMPLETE_SUFFIX):
                 print(
                     f"Note: preserved output from an earlier run kept at "
                     f"'{os.path.join(frames_dir, name)}'; delete it once recovered.",
@@ -737,7 +749,7 @@ def clear_stale_frames(frames_dir: str | os.PathLike | None, allow_delete: bool 
     foreign = [
         name
         for name in entries
-        if not _STALE_FRAME_RE.match(name) and not _is_preserved_output(name, frames_dir)
+        if not ITERATION_FRAME_RE.match(name) and not _is_preserved_output(name, frames_dir)
     ]
     if foreign:
         raise SystemExit(
@@ -745,7 +757,7 @@ def clear_stale_frames(frames_dir: str | os.PathLike | None, allow_delete: bool 
             f"iteration frames (for example '{foreign[0]}'). Use an empty, dedicated "
             "output folder."
         )
-    stale_frames = [name for name in entries if _STALE_FRAME_RE.match(name)]
+    stale_frames = [name for name in entries if ITERATION_FRAME_RE.match(name)]
     if stale_frames and not allow_delete:
         raise SystemExit(
             f"Error: --frames-dir '{frames_dir}' already contains iteration frames. "
@@ -931,6 +943,98 @@ class VideoExportConfig:
     seed: int | None = None
     scale: int = 1
     clear_frames: bool = False
+    octaves: int = 1
+    octave_scale: float = 1.4
+
+
+def _effective_video_octaves(
+    h: int, w: int, model_key: str, octaves: int, octave_scale: float
+) -> int:
+    """Actual number of octaves executed per frame in video/zoom mode."""
+    if octaves == 1:
+        return 1
+    model_spec = MODEL_REGISTRY.get(model_key)
+    model_min = model_spec["min_size"] if model_spec is not None else MIN_OCTAVE_SIZE
+    effective_min_octave = max(MIN_OCTAVE_SIZE, model_min)
+    effective_target_base = max(TARGET_BASE_SIZE, model_min)
+    return plan_octaves(
+        h,
+        w,
+        octaves,
+        octave_scale,
+        min_octave_size=effective_min_octave,
+        target_base_size=effective_target_base,
+    )
+
+
+def _dream_video_frame(
+    model: torch.nn.Module | None,
+    model_key: str,
+    img: torch.Tensor,
+    targets: Collection[str],
+    iterations_per_frame: int,
+    lr: float,
+    octave_scale: float,
+    octaves: int,
+    jitter: int,
+    device: Device,
+    guide_features: GuideFeatures | None = None,
+    target_class: int | None = None,
+    note: Callable[[str], None] | None = None,
+) -> tuple[torch.Tensor, float]:
+    """Run single-scale or multi-octave gradient ascent for one video/zoom frame."""
+    loss = 0.0
+    if iterations_per_frame <= 0:
+        return img, loss
+    if octaves == 1:
+        for _ in range(iterations_per_frame):
+            img, loss = gradient_ascent(
+                cast(torch.nn.Module, model),
+                model_key,
+                img,
+                targets,
+                lr,
+                jitter,
+                guide_features=guide_features,
+                target_class=target_class,
+            )
+        return img, loss
+
+    def _capture_iter(
+        _oi: int, _it: int, _total: int, _cur_img: torch.Tensor, cur_loss: float
+    ) -> None:
+        nonlocal loss
+        loss = cur_loss
+
+    def _step(current_img: torch.Tensor) -> tuple[torch.Tensor, float]:
+        return gradient_ascent(
+            cast(torch.nn.Module, model),
+            model_key,
+            current_img,
+            targets,
+            lr,
+            jitter,
+            guide_features=guide_features,
+            target_class=target_class,
+        )
+
+    img = dream_engine.deepdream(
+        model,
+        model_key,
+        img,
+        targets,
+        iterations_per_frame,
+        lr,
+        octave_scale,
+        octaves,
+        jitter,
+        device,
+        guide_features=guide_features,
+        target_class=target_class,
+        callbacks=DreamCallbacks(iteration=_capture_iter, note=note),
+        step=_step,
+    )
+    return img, loss
 
 
 def dream_zoom_animation(
@@ -965,6 +1069,8 @@ def dream_zoom_animation(
     seed: int | None = None,
     scale=1,
     clear_frames=False,
+    octaves: int | None = None,
+    octave_scale: float | None = None,
 ):
     if config is not None:
         fps = config.fps
@@ -983,9 +1089,22 @@ def dream_zoom_animation(
         resume = resume if resume else getattr(config, "resume", False)
         clear_frames = clear_frames or getattr(config, "clear_frames", False)
         seed = config.seed if seed is None else seed
+        if octaves is None:
+            octaves = getattr(config, "octaves", 1)
+        if octave_scale is None:
+            octave_scale = getattr(config, "octave_scale", 1.4)
+    if octaves is None:
+        octaves = 1
+    if octave_scale is None:
+        octave_scale = 1.4
+
+    if not math.isfinite(octave_scale) or octave_scale <= 1.0:
+        raise SystemExit(f"Error: octave_scale must be > 1.0, got {octave_scale}")
+    if octaves < 0:
+        raise SystemExit(f"Error: num_octaves must be >= 0, got {octaves}")
 
     if seed is not None:
-        random.seed(seed)
+        apply_seed(seed)
 
     if not _VIDEO_AVAILABLE:
         raise SystemExit(
@@ -1030,33 +1149,42 @@ def dream_zoom_animation(
     if resume and frames_dir and os.path.isdir(frames_dir):
         start_frame = _count_resumable_frames(frames_dir, limit=num_frames)
         if start_frame > 0:
+            expected_meta: dict[str, Any] = {
+                "mode": "zoom",
+                "source": source,
+                "width": even_w,
+                "height": even_h,
+                "model": model_key,
+                "layers": targets,
+                "iterations": iterations_per_frame,
+                "lr": lr,
+                "jitter": jitter,
+                "target_class": target_class,
+                "guide": guide,
+                "zoom_scale": zoom_scale,
+                "zoom_rot": zoom_rot,
+                "zoom_cx": zoom_cx,
+                "zoom_cy": zoom_cy,
+                "seed": seed,
+                "octaves": octaves,
+                "octave_scale": octave_scale,
+            }
             _check_resume_compatible(
                 frames_dir,
                 start_frame,
-                {
-                    "mode": "zoom",
-                    "source": source,
-                    "width": even_w,
-                    "height": even_h,
-                    "model": model_key,
-                    "layers": targets,
-                    "iterations": iterations_per_frame,
-                    "lr": lr,
-                    "jitter": jitter,
-                    "target_class": target_class,
-                    "guide": guide,
-                    "zoom_scale": zoom_scale,
-                    "zoom_rot": zoom_rot,
-                    "zoom_cx": zoom_cx,
-                    "zoom_cy": zoom_cy,
-                    "seed": seed,
-                },
+                expected_meta,
             )
             if seed is not None:
-                _advance_jitter_rng(start_frame, iterations_per_frame, jitter)
+                eff_octaves = _effective_video_octaves(
+                    even_h, even_w, model_key, octaves, octave_scale
+                )
+                _advance_jitter_rng(start_frame, iterations_per_frame * eff_octaves, jitter)
 
     if frames_dir:
         ensure_output_dir(frames_dir)
+        zoom_meta_extra: dict[str, Any] = {}
+        zoom_meta_extra["octaves"] = octaves
+        zoom_meta_extra["octave_scale"] = octave_scale
         write_video_frames_meta(
             frames_dir,
             fps=fps,
@@ -1080,6 +1208,7 @@ def dream_zoom_animation(
             jitter=jitter,
             seed=seed,
             total_frames=num_frames,
+            **zoom_meta_extra,
         )
 
     if start_frame >= num_frames and not encode:
@@ -1116,10 +1245,10 @@ def dream_zoom_animation(
 
     # Encode to a temp file and rename only on success: an encoder error or a
     # kill mid-encode must not leave a truncated .mp4 at the real output path.
-    # Pid-qualified (see _atomic_tmp_path) so concurrent writers can't collide.
-    temp_out = _atomic_tmp_path(out_path, ".temp.mp4") if encode else None
+    # Pid-qualified (see atomic_tmp_path) so concurrent writers can't collide.
+    temp_out = atomic_tmp_path(out_path, ".temp.mp4") if encode else None
     if encode and temp_out:
-        _remove_stale_temps(temp_out, out_path + ".temp.mp4")
+        remove_stale_temps(temp_out, out_path + ".temp.mp4")
     keep_temp = False
     writer = None
     try:
@@ -1129,23 +1258,34 @@ def dream_zoom_animation(
                 _append_saved_video_frames(writer, frames_dir, start_frame, scale)
         try:
             loss = 0.0
+            last_note: list[str] = [""]
+
+            def octave_note(message: str) -> None:
+                if message != last_note[0]:
+                    last_note[0] = message
+                    print(f"Note: {message}", flush=True)
+
             for f in range(start_frame, num_frames):
-                for _ in range(iterations_per_frame):
-                    img, loss = gradient_ascent(
-                        model,
-                        model_key,
-                        img,
-                        targets,
-                        lr,
-                        jitter,
-                        guide_features=guide_features,
-                        target_class=target_class,
-                    )
+                img, loss = _dream_video_frame(
+                    model,
+                    model_key,
+                    img,
+                    targets,
+                    iterations_per_frame,
+                    lr,
+                    octave_scale,
+                    octaves,
+                    jitter,
+                    device,
+                    guide_features=guide_features,
+                    target_class=target_class,
+                    note=octave_note,
+                )
                 frame_np = tensor_to_np(img)
                 if writer is not None:
                     writer.append_data(_upscale_frame(frame_np, scale))
                 if frames_dir:
-                    _save_frame_atomic(frame_np, frames_dir, f + 1)
+                    save_frame_atomic(frame_np, frames_dir, f + 1)
                 if (
                     preview_file
                     and (f % 2 == 0 or f == num_frames - 1)
@@ -1170,7 +1310,7 @@ def dream_zoom_animation(
         if not encode or not temp_out:
             return frames_dir
         try:
-            _publish_media(temp_out, out_path)
+            publish_media(temp_out, out_path)
         except PermissionError:
             keep_temp = True
             raise
@@ -1210,6 +1350,8 @@ def dream_video_file(
     seed: int | None = None,
     scale=1,
     clear_frames=False,
+    octaves: int | None = None,
+    octave_scale: float | None = None,
 ):
     if config is not None:
         preview_file = config.preview_file if preview_file is None else preview_file
@@ -1223,9 +1365,22 @@ def dream_video_file(
         resume = resume if resume else getattr(config, "resume", False)
         clear_frames = clear_frames or getattr(config, "clear_frames", False)
         seed = config.seed if seed is None else seed
+        if octaves is None:
+            octaves = getattr(config, "octaves", 1)
+        if octave_scale is None:
+            octave_scale = getattr(config, "octave_scale", 1.4)
+    if octaves is None:
+        octaves = 1
+    if octave_scale is None:
+        octave_scale = 1.4
+
+    if not math.isfinite(octave_scale) or octave_scale <= 1.0:
+        raise SystemExit(f"Error: octave_scale must be > 1.0, got {octave_scale}")
+    if octaves < 0:
+        raise SystemExit(f"Error: num_octaves must be >= 0, got {octaves}")
 
     if seed is not None:
-        random.seed(seed)
+        apply_seed(seed)
 
     if not _VIDEO_AVAILABLE:
         raise SystemExit(
@@ -1289,8 +1444,8 @@ def dream_video_file(
         f"(fps={fps:.2f}, blend={blend_alpha:.2f}{crf_str}{frames_str})...",
         flush=True,
     )
-    temp_out = _atomic_tmp_path(video_out_path, ".temp.mp4") if encode else None
-    remux_out = _atomic_tmp_path(video_out_path, ".remux.temp.mp4") if encode else None
+    temp_out = atomic_tmp_path(video_out_path, ".temp.mp4") if encode else None
+    remux_out = atomic_tmp_path(video_out_path, ".remux.temp.mp4") if encode else None
     final_out = video_out_path
     output_params = _video_output_params(crf, preset)
 
@@ -1298,34 +1453,40 @@ def dream_video_file(
     # appended to (or fail to overwrite) and corrupt this encode. Legacy
     # fixed-suffix temps from older versions are cleared too.
     if encode and temp_out and remux_out:
-        _remove_stale_temps(
+        remove_stale_temps(
             temp_out, remux_out, video_out_path + ".temp.mp4", video_out_path + ".remux.temp.mp4"
         )
 
     prev_dreamed = None
     if start_frame > 0:
         canvas_w, canvas_h = _video_canvas_size(first_frame_size, max_size)
+        expected_video_meta: dict[str, Any] = {
+            "mode": "video",
+            "source": video_in_path,
+            "width": canvas_w,
+            "height": canvas_h,
+            "model": model_key,
+            "layers": targets,
+            "iterations": iterations_per_frame,
+            "lr": lr,
+            "jitter": jitter,
+            "target_class": target_class,
+            "guide": guide,
+            "video_blend": blend_alpha,
+            "seed": seed,
+            "octaves": octaves,
+            "octave_scale": octave_scale,
+        }
         _check_resume_compatible(
             frames_dir,
             start_frame,
-            {
-                "mode": "video",
-                "source": video_in_path,
-                "width": canvas_w,
-                "height": canvas_h,
-                "model": model_key,
-                "layers": targets,
-                "iterations": iterations_per_frame,
-                "lr": lr,
-                "jitter": jitter,
-                "target_class": target_class,
-                "guide": guide,
-                "video_blend": blend_alpha,
-                "seed": seed,
-            },
+            expected_video_meta,
         )
         if seed is not None:
-            _advance_jitter_rng(start_frame, iterations_per_frame, jitter)
+            eff_octaves = _effective_video_octaves(
+                canvas_h, canvas_w, model_key, octaves, octave_scale
+            )
+            _advance_jitter_rng(start_frame, iterations_per_frame * eff_octaves, jitter)
         last_frame_path = os.path.join(frames_dir, f"frame_{start_frame:06d}.png")
         with Image.open(last_frame_path) as last_frame_pil:
             prev_dreamed = pil_to_tensor(last_frame_pil.convert("RGB")).to(device)
@@ -1352,6 +1513,8 @@ def dream_video_file(
         "jitter": jitter,
         "seed": seed,
     }
+    meta_kwargs["octaves"] = octaves
+    meta_kwargs["octave_scale"] = octave_scale
 
     frame_idx = 0
     keep_temp = False
@@ -1366,6 +1529,13 @@ def dream_video_file(
         try:
             loss = 0.0
             target_canvas_size = None
+            last_note: list[str] = [""]
+
+            def octave_note(message: str) -> None:
+                if message != last_note[0]:
+                    last_note[0] = message
+                    print(f"Note: {message}", flush=True)
+
             for raw_frame in iio.imiter(os.path.abspath(video_in_path)):
                 frame_idx += 1
                 pil_frame = Image.fromarray(raw_frame).convert("RGB")
@@ -1418,24 +1588,28 @@ def dream_video_file(
                 else:
                     cur_img = frame_t
 
-                for _ in range(iterations_per_frame):
-                    cur_img, loss = gradient_ascent(
-                        model,
-                        model_key,
-                        cur_img,
-                        targets,
-                        lr,
-                        jitter,
-                        guide_features=guide_features,
-                        target_class=target_class,
-                    )
+                cur_img, loss = _dream_video_frame(
+                    model,
+                    model_key,
+                    cur_img,
+                    targets,
+                    iterations_per_frame,
+                    lr,
+                    octave_scale,
+                    octaves,
+                    jitter,
+                    device,
+                    guide_features=guide_features,
+                    target_class=target_class,
+                    note=octave_note,
+                )
 
                 prev_dreamed = cur_img.detach()
                 frame_np = tensor_to_np(cur_img)
                 if writer is not None:
                     writer.append_data(_upscale_frame(frame_np, scale))
                 if frames_dir:
-                    _save_frame_atomic(frame_np, frames_dir, frame_idx)
+                    save_frame_atomic(frame_np, frames_dir, frame_idx)
 
                 if (
                     preview_file
@@ -1512,43 +1686,6 @@ def dream_video_file(
         raise
 
 
-def list_video_frames(frames_dir):
-    """Sorted frame PNGs in *frames_dir*; prefers frame_NNNNNN.png, then sorted
-    o*_i* or generic PNGs so timelapse folders can be re-exported. GUI preview
-    temps are skipped; unreadable folders return [] instead of raising."""
-    try:
-        names = os.listdir(frames_dir)
-    except OSError:
-        return []
-    numbered = []
-    for name in names:
-        m = VIDEO_FRAME_PATTERN.match(name)
-        if m:
-            numbered.append((int(m.group(1)), name))
-    if numbered:
-        numbered.sort()
-        return [os.path.join(frames_dir, name) for _, name in numbered]
-    octave_frames = []
-    for name in names:
-        m = re.match(r"^o(\d+)_i(\d+)\.png$", name, re.IGNORECASE)
-        if m:
-            octave_frames.append((int(m.group(1)), int(m.group(2)), name))
-    if octave_frames:
-        octave_frames.sort()
-        return [os.path.join(frames_dir, name) for _, _, name in octave_frames]
-    generic = [
-        n
-        for n in names
-        if n.lower().endswith(".png")
-        and not n.lower().startswith(("_gui_preview", "."))
-        and not n.lower().endswith(".tmp")
-    ]
-    generic.sort(
-        key=lambda text: [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
-    )
-    return [os.path.join(frames_dir, n) for n in generic]
-
-
 def _encode_png_sequence(files, out_path, fps=30, crf=17, preset="medium", what="video", scale=1):
     """Encode sorted PNG *files* to an H.264 .mp4 at *out_path* (atomic).
 
@@ -1569,8 +1706,8 @@ def _encode_png_sequence(files, out_path, fps=30, crf=17, preset="medium", what=
         flush=True,
     )
     output_params = _video_output_params(crf, preset)
-    temp_out = _atomic_tmp_path(out_path, ".temp.mp4")
-    _remove_stale_temps(temp_out, out_path + ".temp.mp4")
+    temp_out = atomic_tmp_path(out_path, ".temp.mp4")
+    remove_stale_temps(temp_out, out_path + ".temp.mp4")
     try:
         writer = _open_video_writer(temp_out, fps, output_params)
         total_frames = len(files)
@@ -1643,8 +1780,8 @@ def _remux_audio(silent_mp4, audio_source, final_out):
 
     The audio is re-encoded to AAC through a temp file and the final path is
     returned; a failed remux warns and falls back to the silent video."""
-    remux_out = _atomic_tmp_path(final_out, ".remux.temp.mp4")
-    _remove_stale_temps(remux_out, final_out + ".remux.temp.mp4")
+    remux_out = atomic_tmp_path(final_out, ".remux.temp.mp4")
+    remove_stale_temps(remux_out, final_out + ".remux.temp.mp4")
     target = silent_mp4
     try:
         print("Remuxing audio track (AAC)...", flush=True)
@@ -1696,7 +1833,7 @@ def _remux_audio(silent_mp4, audio_source, final_out):
             except OSError:
                 pass
         print("Warning: Audio remux failed; output will have no audio track.", flush=True)
-    _publish_media(target, final_out)
+    publish_media(target, final_out)
     if target is remux_out and os.path.exists(silent_mp4):
         try:
             os.remove(silent_mp4)
@@ -1739,7 +1876,7 @@ def compile_video_frames(
                 keep_temp = True
                 raise
         try:
-            _publish_media(temp_out, out_path)
+            publish_media(temp_out, out_path)
         except PermissionError:
             keep_temp = True
             raise
@@ -1764,7 +1901,7 @@ def compile_timelapse(frames_dir, out_path, fps=30, crf=17, preset="medium", sca
     # groups are the sort key.
     parsed = []
     for fname in os.listdir(frames_dir):
-        m = re.match(r"^o(\d+)_i(\d+)\.png$", fname, re.IGNORECASE)
+        m = ITERATION_FRAME_RE.match(fname)
         if m:
             parsed.append((int(m.group(1)), int(m.group(2)), fname))
     parsed.sort()
@@ -1777,7 +1914,7 @@ def compile_timelapse(frames_dir, out_path, fps=30, crf=17, preset="medium", sca
         files, out_path, fps=fps, crf=crf, preset=preset, scale=scale, what="timelapse"
     )
     try:
-        _publish_media(temp_out, out_path, "timelapse")
+        publish_media(temp_out, out_path, "timelapse")
     except PermissionError:
         # Destination locked: keep the completed temp so the user can recover it.
         raise
@@ -1808,24 +1945,19 @@ def _run_encode_frames_mode(
         raise SystemExit(f"Error: No PNG frames found in '{frames_dir}'.")
     meta = read_video_frames_meta(frames_dir)
     out = args.out
-    if os.path.isdir(out) or not out.lower().endswith(".mp4"):
+    _, out_ext = os.path.splitext(out)
+    is_dir_target = os.path.isdir(out) or out.endswith(("/", "\\")) or not out_ext
+    if not is_dir_target and out_ext.lower() != ".mp4":
+        raise SystemExit(f"Error: video output file must use the .mp4 extension (got '{out}').")
+    if is_dir_target:
         ensure_output_dir(out)
-        candidate = build_systematic_video_name(
-            source=meta.get("source") or os.path.basename(os.path.normpath(frames_dir)),
-            custom_name=meta.get("custom_name"),
-            size=meta.get("size"),
-            width=meta.get("width"),
-            height=meta.get("height"),
-            model=meta.get("model"),
-            layers=meta.get("layers"),
-            iterations=meta.get("iterations"),
-            target_class=meta.get("target_class"),
-            class_name=meta.get("class_name"),
-            guide=meta.get("guide"),
-            mode=meta.get("mode", "zoom"),
+        resolved = suggest_video_name_from_meta(
+            meta,
+            out_dir=out,
             crf=video_crf if video_crf is not None else 17,
+            source_fallback=os.path.basename(os.path.normpath(frames_dir)),
+            mode_fallback="zoom",
         )
-        resolved = resolve_name_conflict(out, candidate)
         out = os.path.join(out, resolved)
     audio_from = args.encode_audio_from or meta.get("source")
     if not has_audio_stream(audio_from):
@@ -2121,7 +2253,7 @@ def _resolve_and_validate_args(
     if args.octave_scale is None:
         args.octave_scale = model_defaults.get("octave_scale", 1.4)
     if args.octaves is None:
-        args.octaves = model_defaults.get("octaves", 0)
+        args.octaves = 1 if (args.zoom or args.video) else model_defaults.get("octaves", 0)
     if args.jitter is None:
         args.jitter = model_defaults.get("jitter", 32)
     if args.size is None:
@@ -2672,6 +2804,8 @@ def _execute_image_plan(
                 resume=bool(args.resume),
                 clear_frames=bool(args.clear_frames),
                 seed=image_seed,
+                octaves=args.octaves,
+                octave_scale=args.octave_scale,
             )
 
             if args.zoom:

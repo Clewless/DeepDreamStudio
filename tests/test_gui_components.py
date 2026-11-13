@@ -261,3 +261,151 @@ def test_sweep_spares_temps_that_are_still_being_written(tmp_path: Path) -> None
     assert gui_helpers.sweep_orphaned_temp_files(out) == 2
     assert not temp.exists()
     assert not frame_temp.exists()
+
+
+def test_video_frame_loader_queues_worker_errors_for_poll_thread() -> None:
+    import threading
+
+    callback_threads: list[int] = []
+    received: list[tuple] = []
+
+    def on_result(item: tuple) -> None:
+        callback_threads.append(threading.get_ident())
+        received.append(item)
+
+    loader = gui_helpers.VideoFrameLoader(on_result)
+    try:
+        main_tid = threading.get_ident()
+        with mock.patch.object(gui_helpers, "_decode_frame", side_effect=RuntimeError("boom")):
+            loader.request_frame("mp4", "clip.mp4", 0, token=1)
+            assert loader.wait_idle(2.0)
+        # Worker must NOT invoke on_result off-thread.
+        assert received == []
+        loader.poll()
+        assert len(received) == 1
+        assert received[0][0] == "error"
+        assert "boom" in received[0][1]
+        assert callback_threads == [main_tid]
+    finally:
+        loader.close()
+
+
+def test_video_frame_loader_close_handles_full_request_queue() -> None:
+    loader = gui_helpers.VideoFrameLoader(lambda _r: None)
+    try:
+        # Simulate a bounded full request queue: close() must catch queue.Full.
+        full_q: queue.Queue = queue.Queue(maxsize=1)
+        full_q.put_nowait(("sentinel",))
+        loader._requests = full_q
+        loader.close(join_timeout=0.05)
+        assert loader._closed is True
+    finally:
+        loader._requests = queue.Queue()
+        loader._requests.put_nowait(None)
+        loader._thread.join(timeout=1.0)
+
+
+def test_video_frame_loader_trim_queue_preserves_stop_sentinel() -> None:
+    loader = gui_helpers.VideoFrameLoader(lambda _r: None, max_pending=2)
+    try:
+        # Pause worker by holding nothing, instead construct a fresh queue directly.
+        loader._requests.put_nowait(None)
+        loader._thread.join(timeout=1.0)
+        q: queue.Queue = queue.Queue()
+        for i in range(4):
+            q.put(("frame", "mp4", "clip.mp4", i, i))
+        q.put(None)
+        loader._requests = q
+        loader._last_kind = "frame"
+        loader._submitted = 4
+        loader._trim_queue()
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        assert items[-1] is None
+        assert [item[3] for item in items[:-1]] == [2, 3]
+        assert loader._submitted == 2
+    finally:
+        loader._closed = True
+
+
+def test_probe_video_does_not_report_2001_when_scan_limit_exceeded() -> None:
+    class _FakeReader:
+        def __init__(self, count: int, duration: float | None = None) -> None:
+            self._count = count
+            self._duration = duration
+
+        def count_frames(self) -> float:
+            return float("inf")
+
+        def get_meta_data(self) -> dict:
+            meta: dict[str, float] = {"fps": 25.0}
+            if self._duration is not None:
+                meta["duration"] = self._duration
+            return meta
+
+        def __iter__(self):
+            return iter(range(self._count))
+
+        def close(self) -> None:
+            pass
+
+    fake_imageio = SimpleNamespace(get_reader=lambda _path: _FakeReader(2050, duration=None))
+    with mock.patch.dict(sys.modules, {"imageio": fake_imageio}):
+        total, fps = gui_helpers.probe_video("long.mp4")
+    assert total == 0
+    assert fps == 25.0
+
+    fake_imageio_dur = SimpleNamespace(get_reader=lambda _path: _FakeReader(2050, duration=100.0))
+    with mock.patch.dict(sys.modules, {"imageio": fake_imageio_dur}):
+        total_est, fps_est = gui_helpers.probe_video("long_dur.mp4")
+    assert total_est == 2500
+    assert fps_est == 25.0
+
+
+@pytest.mark.gui
+def test_modern_widgets_dimensions_placeholder_and_single_resize() -> None:
+    import tkinter as tk
+
+    from PIL import Image
+
+    from app.gui_widgets import ModernEntry, ModernFrame, ModernImage
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display not available: {exc}")
+    root.withdraw()
+    try:
+        frame = ModernFrame(root, width=180, height=90)
+        assert int(frame.cget("width")) == 180
+        assert int(frame.cget("height")) == 90
+
+        entry = ModernEntry(root, width=140, placeholder_text="hint", state="readonly")
+        assert int(entry.cget("width")) > 0
+        assert entry.get() == ""
+        entry.insert(0, "blocked")
+        assert entry.get() == ""
+        entry.configure(state="normal")
+        entry.insert(0, "typed")
+        assert entry.get() == "typed"
+        entry.configure(state="disabled")
+        entry.delete(0, "end")
+        assert entry.get() == "typed"
+
+        # Rebinding textvariable while showing placeholder should reveal the new var's value.
+        entry2 = ModernEntry(root, placeholder_text="hint2")
+        assert entry2.get() == ""
+        bound_var = tk.StringVar(value="bound")
+        entry2.configure(textvariable=bound_var)
+        assert entry2.get() == "bound"
+
+        # ModernImage should call resize() directly without thumbnail() pre-shrinking.
+        src = Image.new("RGB", (400, 100), color=(10, 20, 30))
+        with mock.patch.object(src, "thumbnail", wraps=src.thumbnail) as thumb_spy:
+            img_widget = ModernImage(src, size=(120, 60))
+        thumb_spy.assert_not_called()
+        assert img_widget.width() == 120
+        assert img_widget.height() == 60
+    finally:
+        root.destroy()

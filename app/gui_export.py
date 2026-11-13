@@ -7,11 +7,7 @@ from dataclasses import dataclass
 
 from .gui_helpers import venv_python
 from .gui_job import GenerationJob
-from .model_data import (
-    build_systematic_video_name,
-    read_video_frames_meta,
-    resolve_name_conflict,
-)
+from .model_data import read_video_frames_meta, suggest_video_name_from_meta
 
 
 @dataclass(frozen=True)
@@ -59,21 +55,11 @@ def suggest_video_name(
 ) -> str:
     """Combine the generating job and persisted metadata into a non-conflicting name."""
     meta = read_video_frames_meta(frames_dir) if frames_dir else {}
-    candidate = build_systematic_video_name(
-        source=getattr(job, "image_path", None) or source or meta.get("source"),
-        custom_name=getattr(job, "custom_name", None) or meta.get("custom_name"),
-        size=getattr(job, "size", None) if job is not None else meta.get("size"),
-        width=meta.get("width"),
-        height=meta.get("height"),
-        model=getattr(job, "model_key", None) or meta.get("model"),
-        layers=getattr(job, "layer_spec", None) or meta.get("layers"),
-        iterations=(
-            getattr(job, "iterations", None) if job is not None else meta.get("iterations")
-        ),
-        target_class=getattr(job, "target_class", None) or meta.get("target_class"),
-        class_name=meta.get("class_name"),
-        guide=getattr(job, "guide_path", None) or meta.get("guide"),
-        mode=getattr(job, "mode", None) or mode or meta.get("mode") or "zoom",
+    return suggest_video_name_from_meta(
+        meta,
+        out_dir=out_dir,
         crf=crf,
+        job=job,
+        source_fallback=source,
+        mode_fallback=mode,
     )
-    return resolve_name_conflict(out_dir, candidate)

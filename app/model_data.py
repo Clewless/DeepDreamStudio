@@ -291,7 +291,8 @@ def write_video_frames_meta(
                     pass
         # Keep null distinct from an older metadata file that never recorded
         # the seed; resume compatibility uses it to reject seeded/unseeded mixes.
-        meta["seed"] = seed
+        if "seed" not in meta:
+            meta["seed"] = None
         if target_class is not None:
             meta["target_class"] = target_class
         if class_name is not None:
@@ -326,8 +327,17 @@ def read_video_frames_meta(frames_dir: str | Path | None) -> dict[str, Any]:
 
 
 _RESUME_PATH_KEYS = ("source", "guide")
-_RESUME_FLOAT_KEYS = ("zoom_scale", "zoom_rot", "zoom_cx", "zoom_cy", "video_blend", "lr")
+_RESUME_FLOAT_KEYS = (
+    "zoom_scale",
+    "zoom_rot",
+    "zoom_cx",
+    "zoom_cy",
+    "video_blend",
+    "lr",
+    "octave_scale",
+)
 _RESUME_OPTIONAL_KEYS = ("target_class", "guide", "seed")
+_RESUME_OPTIONAL_DEFAULTS: dict[str, Any] = {"octaves": 1}
 
 
 def _norm_resume_value(key: str, val: Any) -> Any:
@@ -344,7 +354,7 @@ def _norm_resume_value(key: str, val: Any) -> Any:
             return float(val)
         except (TypeError, ValueError):
             return val
-    if key in ("width", "height", "iterations", "jitter", "seed"):
+    if key in ("width", "height", "iterations", "jitter", "seed", "octaves"):
         try:
             return int(val)
         except (TypeError, ValueError):
@@ -362,6 +372,8 @@ def resume_mismatches(saved: dict[str, Any], expected: dict[str, Any]) -> list[s
             have = saved[key]
         elif key in _RESUME_OPTIONAL_KEYS and "model" in saved:
             have = None
+        elif key in _RESUME_OPTIONAL_DEFAULTS and "model" in saved:
+            have = _RESUME_OPTIONAL_DEFAULTS[key]
         else:
             continue
         a = _norm_resume_value(key, have)
@@ -553,3 +565,100 @@ def resolve_name_conflict(directory: str | Path | None, filename: str) -> str:
         if candidate.lower() not in existing_lower:
             return candidate
         counter += 1
+
+
+# Shared temp-file and frame-sequence naming conventions across CLI and GUI.
+COMPLETE_SUFFIX = ".complete"
+PID_TEMP_RE = re.compile(r"\.p(\d+)\.(?:tmp|(?:remux\.)?temp\.mp4)$", re.IGNORECASE)
+FRAMES_DIR_RE = re.compile(r"^frames_job\d+_p(\d+)$", re.IGNORECASE)
+SEQUENCE_TEMP_RE = re.compile(r"^\.frame_\d+\.tmp\.png$", re.IGNORECASE)
+VIDEO_FRAME_PATTERN = re.compile(r"^frame_(\d+)\.png$", re.IGNORECASE)
+ITERATION_FRAME_RE = re.compile(r"^o(\d+)_i(\d+)\.png$", re.IGNORECASE)
+ITERATION_TEMP_RE = re.compile(r"^o\d+_i\d+\.png\.p\d+\.tmp(?:\.complete)?$", re.IGNORECASE)
+
+
+def list_video_frames(frames_dir: str | os.PathLike | None) -> list[str]:
+    """Return sorted PNG frame paths in *frames_dir*.
+
+    Prefers ``frame_NNNNNN.png``, then ``o*_i*.png`` iteration frames, then
+    natural-sorted generic PNGs while skipping preview/atomic temp files.
+    """
+    if not frames_dir:
+        return []
+    base = os.fspath(frames_dir)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+
+    numbered: list[tuple[int, str]] = []
+    for name in names:
+        m = VIDEO_FRAME_PATTERN.match(name)
+        if m:
+            try:
+                numbered.append((int(m.group(1)), name))
+            except ValueError:
+                continue
+    if numbered:
+        numbered.sort()
+        return [os.path.join(base, name) for _, name in numbered]
+
+    octave_frames: list[tuple[int, int, str]] = []
+    for name in names:
+        m = ITERATION_FRAME_RE.match(name)
+        if m:
+            try:
+                octave_frames.append((int(m.group(1)), int(m.group(2)), name))
+            except ValueError:
+                continue
+    if octave_frames:
+        octave_frames.sort()
+        return [os.path.join(base, name) for _, _, name in octave_frames]
+
+    generic = [
+        n
+        for n in names
+        if n.lower().endswith(".png")
+        and not n.lower().startswith(("_gui_preview", "."))
+        and not n.lower().endswith((".tmp", ".tmp.png"))
+    ]
+    generic.sort(
+        key=lambda text: [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
+    )
+    return [os.path.join(base, n) for n in generic]
+
+
+def suggest_video_name_from_meta(
+    meta: dict[str, Any],
+    *,
+    out_dir: str | Path | None,
+    crf: int | None,
+    job: Any = None,
+    source_fallback: str | None = None,
+    mode_fallback: str | None = None,
+) -> str:
+    """Combine optional job parameters and persisted metadata into a unique .mp4 name."""
+    candidate = build_systematic_video_name(
+        source=getattr(job, "image_path", None) or meta.get("source") or source_fallback,
+        custom_name=getattr(job, "custom_name", None) or meta.get("custom_name"),
+        size=(
+            getattr(job, "size", None)
+            if getattr(job, "size", None) is not None
+            else meta.get("size")
+        ),
+        width=meta.get("width"),
+        height=meta.get("height"),
+        model=getattr(job, "model_key", None) or meta.get("model"),
+        layers=getattr(job, "layer_spec", None) or meta.get("layers"),
+        iterations=(
+            getattr(job, "iterations", None)
+            if getattr(job, "iterations", None) is not None
+            else meta.get("iterations")
+        ),
+        target_class=getattr(job, "target_class", None) or meta.get("target_class"),
+        class_name=meta.get("class_name"),
+        guide=getattr(job, "guide_path", None) or meta.get("guide"),
+        mode=getattr(job, "mode", None) or meta.get("mode") or mode_fallback or "zoom",
+        crf=crf,
+    )
+    return resolve_name_conflict(out_dir, candidate)

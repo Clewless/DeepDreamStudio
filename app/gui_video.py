@@ -39,6 +39,12 @@ from .gui_widgets import (
 from .protocol import EV_ERROR, EV_PID, parse_event
 
 
+def _same_path(path_a: str | None, path_b: str | None) -> bool:
+    if not path_a or not path_b:
+        return False
+    return os.path.normcase(os.path.abspath(path_a)) == os.path.normcase(os.path.abspath(path_b))
+
+
 class VideoExportMixin:
     """Quality preset + Save Video UI and its encode-subprocess lifecycle."""
 
@@ -47,6 +53,7 @@ class VideoExportMixin:
     _setup_mp4_preview: Callable[..., Any]
     _ensure_poll: Callable[..., Any]
     _stop_video_playback: Callable[..., Any]
+    _reset_video_loader: Callable[..., Any]
     _cleanup_job_temps: Callable[..., Any]
     _slider: Callable[..., Any]
 
@@ -78,6 +85,9 @@ class VideoExportMixin:
     _view_timelapse_btn: Any
     _output_path: Any
     _timelapse_mp4: Any
+    _video_kind: str | None
+    _video_mp4: str | None
+    _video_loader: Any
 
     # Widget handles populated during build.
     _video_quality_seg: Any
@@ -490,6 +500,13 @@ class VideoExportMixin:
         self._set_encode_progress(0)
         self._set_encode_status("Encoding video...", WARNING)
         self._stop_video_playback()
+        if getattr(self, "_video_kind", None) == "mp4" and _same_path(
+            getattr(self, "_video_mp4", None), path
+        ):
+            self._reset_video_loader()
+            loader = getattr(self, "_video_loader", None)
+            if loader is not None:
+                loader.wait_idle(timeout=2.0)
         self._video_export_failed = False
         self._video_export_pid = None
         self._video_export_prev_title = None
@@ -498,7 +515,8 @@ class VideoExportMixin:
             self._preview_title.configure(text=f"Encoding Video -> {Path(path).name}...")
         except tk.TclError:
             pass
-        self._output_path = None
+        if _same_path(self._output_path, path):
+            self._output_path = None
         if not self._queue_running and self._proc is None:
             self._stop_btn.configure(state="normal", text_color=TEXT_MAIN)
         self._refresh_video_save_ui()
@@ -639,7 +657,8 @@ class VideoExportMixin:
                 color=SUCCESS,
             )
         else:
-            self._output_path = None
+            if _same_path(self._output_path, out_path):
+                self._output_path = None
             if owned_status:
                 self._progress.set(0)
             # A killed encoder runs no cleanup, and a failed one may have been

@@ -10,7 +10,6 @@ from typing import Any
 
 from .gui_widgets import (
     ACCENT,
-    ACCENT_HOVER,
     BG_CARD,
     BG_DEEP,
     BG_PANEL,
@@ -110,7 +109,6 @@ class TargetClassPanelMixin:
             border_color=BORDER,
             text_color=TEXT_MAIN,
             font=ModernFont(family="Segoe UI", size=10),
-            height=28,
         )
         self._class_search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self._class_search_entry.bind("<Return>", self._on_class_search_enter)
@@ -141,7 +139,6 @@ class TargetClassPanelMixin:
             selected_color=BORDER,
             selected_hover_color=ACCENT,
             font=ModernFont(family="Segoe UI", size=9),
-            height=24,
         )
         self._class_filter_seg.set("Popular")
         self._class_filter_seg.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 4))
@@ -158,14 +155,7 @@ class TargetClassPanelMixin:
             self._class_frame,
             values=init_values,
             command=self._on_class_dropdown_select,
-            fg_color=BG_PANEL,
-            button_color=ACCENT,
-            button_hover_color=ACCENT_HOVER,
-            dropdown_fg_color=BG_CARD,
-            dropdown_hover_color=BORDER,
             font=ModernFont(family="Segoe UI", size=11),
-            text_color=TEXT_MAIN,
-            height=30,
         )
         self._class_dropdown.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 4))
         Tooltip(

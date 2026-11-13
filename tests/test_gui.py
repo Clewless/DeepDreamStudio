@@ -567,6 +567,22 @@ class TestDeepDreamGUIInit(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_restores_video_mode_coerces_auto_octaves_to_one(self):
+        payload = dict(gui.load_settings())
+        payload.update({"mode": "Dream Video", "octaves": 0})
+        try:
+            with mock.patch.object(gui, "load_settings", return_value=payload):
+                app = gui.DeepDreamGUI()
+        except Exception as exc:
+            if "no display name" in str(exc).lower() or "tcl" in str(exc).lower():
+                self.skipTest("Tk display not available")
+            raise
+        try:
+            self.assertEqual(app._octaves.get(), 1)
+            self.assertEqual(app._saved_single_image_octaves, 0)
+        finally:
+            app.destroy()
+
     def test_restores_timelapse_video_quality_visibility(self):
         payload = dict(gui.load_settings())
         payload.update({"mode": "Single Image", "timelapse": True})
@@ -3780,6 +3796,37 @@ class TestIntegratedViewerGUI(unittest.TestCase):
             self.assertEqual(self.app._run_btn.bind("<Enter>"), run_enter_binding)
             self.assertEqual(self.app._main_resume_btn.bind("<Enter>"), resume_enter_binding)
 
+    def test_guide_drop_zone_loads_dropped_image(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            guide_img = os.path.join(td, "style_guide.png")
+            Image.new("RGB", (48, 48), color=(12, 34, 56)).save(guide_img)
+            event = mock.MagicMock()
+            event.data = f"{{{guide_img}}}"
+            self.app._on_guide_drop(event)
+            self.assertEqual(self.app._guide_path.get(), guide_img)
+
+    def test_collect_settings_includes_layer_mode_and_video_preset(self):
+        self.app._layer_mode_var.set("Multi-Layer")
+        self.app._custom_layers_var.set("features.15,features.22")
+        self.app._on_video_quality_seg_change("Lossless")
+        self.app._video_crf.set(15)
+        collected = self.app._collect_settings()
+        self.assertEqual(collected["layer_mode"], "Multi-Layer")
+        self.assertEqual(collected["custom_layers"], "features.15,features.22")
+        self.assertEqual(collected["video_quality"], "Custom")
+        self.assertEqual(collected["video_quality_preset"], "Lossless")
+        self.assertEqual(collected["video_crf"], 15)
+
+    def test_mode_switch_toggles_default_octaves_between_auto_and_single(self):
+        self.app._on_mode_change("Single Image")
+        self.app._octaves.set(0)
+        self.app._on_mode_change("Dream Zoom")
+        self.assertEqual(self.app._octaves.get(), 1)
+        self.app._on_mode_change("Single Image")
+        self.assertEqual(self.app._octaves.get(), 0)
+
 
 class TestFontResolution(unittest.TestCase):
     """Windows-only font families must resolve to something on every platform."""
@@ -3871,6 +3918,283 @@ class TestOptionDbFontDefaults(unittest.TestCase):
             tk.Label(root, text="uses object font", font=gui_widgets.ModernFont(size=10))
         finally:
             root.destroy()
+
+
+@pytest.mark.gui
+class TestGuiRegressionFixes(unittest.TestCase):
+    def _make_app(self, settings_overrides: dict[str, Any] | None = None):
+        payload = dict(gui.load_settings())
+        if settings_overrides:
+            payload.update(settings_overrides)
+        try:
+            with mock.patch.object(gui, "load_settings", return_value=payload):
+                return gui.DeepDreamGUI()
+        except Exception as exc:
+            if "no display name" in str(exc).lower() or "tcl" in str(exc).lower():
+                self.skipTest("Tk display not available")
+            raise
+
+    def test_zero_numeric_settings_preserved_on_startup(self):
+        app = self._make_app(
+            {
+                "mode": "Dream Zoom",
+                "size": 0,
+                "zoom_rot": 0.0,
+                "zoom_cx": 0.0,
+                "video_blend": 0.0,
+            }
+        )
+        try:
+            self.assertEqual(app._size.get(), 0)
+            self.assertEqual(app._zoom_rot.get(), 0.0)
+            self.assertEqual(app._zoom_cx.get(), 0.0)
+            # 0.0 must not fall back to default 0.5 via `or`; slider min clamps it to 0.1.
+            self.assertEqual(app._video_blend.get(), 0.1)
+        finally:
+            app.destroy()
+
+    def test_startup_with_unreadable_guide_image_avoids_modal_and_falls_back_to_unguided(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_guide = os.path.join(td, "corrupt.png")
+            Path(bad_guide).write_bytes(b"not an image")
+            with mock.patch.object(gui.messagebox, "showerror") as mock_err:
+                app = self._make_app({"guidance_mode": "Guide Image", "guide_path": bad_guide})
+            try:
+                mock_err.assert_not_called()
+                self.assertEqual(app._guidance_mode_var.get(), "Unguided")
+            finally:
+                app.destroy()
+
+    def test_saved_target_class_restored_even_when_starting_unguided(self):
+        app = self._make_app({"guidance_mode": "Unguided", "target_class": "pizza"})
+        try:
+            self.assertEqual(app._target_class_var.get(), "pizza")
+            app._guidance_mode_var.set("Target Class")
+            app._on_guidance_change("Target Class")
+            self.assertEqual(app._target_class_var.get(), "pizza")
+        finally:
+            app.destroy()
+
+    def test_target_class_disables_single_layer_menu_and_updates_guidance_note(self):
+        app = self._make_app({"guidance_mode": "Unguided", "layer_mode": "Single Layer"})
+        try:
+            self.assertEqual(str(app._layer_menu.cget("state")), "readonly")
+            app._guidance_mode_var.set("Target Class")
+            app._on_guidance_change("Target Class")
+            self.assertEqual(str(app._layer_menu.cget("state")), "disabled")
+            self.assertIn("inactive", app._layer_guidance_note.cget("text").lower())
+
+            app._layer_mode_var.set("Multi-Layer")
+            app._on_layer_mode_change("Multi-Layer")
+            self.assertIn("combined", app._layer_guidance_note.cget("text").lower())
+
+            app._guidance_mode_var.set("Unguided")
+            app._on_guidance_change("Unguided")
+            app._layer_mode_var.set("Single Layer")
+            app._on_layer_mode_change("Single Layer")
+            self.assertEqual(str(app._layer_menu.cget("state")), "readonly")
+        finally:
+            app.destroy()
+
+    def test_mode_switch_preserves_single_image_timelapse_and_save_frames_prefs(self):
+        from PIL import Image
+
+        app = self._make_app({"mode": "Single Image"})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                img_path = os.path.join(td, "photo.png")
+                Image.new("RGB", (32, 32), color=(50, 60, 70)).save(img_path)
+                app._image_path.set(img_path)
+                app._out_dir.set(td)
+                app._timelapse.set(True)
+                app._save_frames.set(True)
+
+                app._mode_var.set("Dream Zoom")
+                app._on_mode_change("Dream Zoom")
+                self.assertTrue(app._timelapse.get())
+                self.assertTrue(app._save_frames.get())
+                zoom_job = app._create_job_from_inputs()
+                assert zoom_job is not None
+                self.assertFalse(zoom_job.timelapse)
+                self.assertFalse(zoom_job.save_frames)
+
+                app._mode_var.set("Single Image")
+                app._on_mode_change("Single Image")
+                self.assertTrue(app._timelapse.get())
+                self.assertTrue(app._save_frames.get())
+                img_job = app._create_job_from_inputs()
+                assert img_job is not None
+                self.assertTrue(img_job.timelapse)
+                self.assertTrue(img_job.save_frames)
+        finally:
+            app.destroy()
+
+    def test_drop_aborts_batch_when_first_file_fails_to_load(self):
+        from PIL import Image
+
+        app = self._make_app({"mode": "Dream Video"})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                bad_img = os.path.join(td, "bad.png")
+                good_img = os.path.join(td, "good.png")
+                Path(bad_img).write_bytes(b"corrupt")
+                Image.new("RGB", (32, 32), color=(1, 2, 3)).save(good_img)
+                event = mock.MagicMock()
+                event.data = f"{{{bad_img}}} {{{good_img}}}"
+                with mock.patch.object(gui.messagebox, "showerror") as mock_err:
+                    app._on_drop(event)
+                mock_err.assert_called_once()
+                self.assertEqual(app._job_queue, [])
+                self.assertEqual(app._mode_var.get(), "Dream Video")
+        finally:
+            app.destroy()
+
+    def test_drop_unknown_target_class_warns_once_before_queuing(self):
+        from PIL import Image
+
+        app = self._make_app({"mode": "Single Image"})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                img1 = os.path.join(td, "one.png")
+                img2 = os.path.join(td, "two.png")
+                Image.new("RGB", (32, 32), color=(1, 2, 3)).save(img1)
+                Image.new("RGB", (32, 32), color=(4, 5, 6)).save(img2)
+                app._guidance_mode_var.set("Target Class")
+                app._target_class_var.set("not_a_real_imagenet_class")
+                event = mock.MagicMock()
+                event.data = f"{{{img1}}} {{{img2}}}"
+                with mock.patch.object(gui.messagebox, "showwarning") as mock_warn:
+                    app._on_drop(event)
+                mock_warn.assert_called_once()
+                self.assertEqual(app._job_queue, [])
+        finally:
+            app.destroy()
+
+    def test_load_image_preview_handles_video_runtime_error(self):
+        app = self._make_app({"mode": "Dream Video"})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                bad_vid = os.path.join(td, "bad.mp4")
+                Path(bad_vid).write_bytes(b"corrupt")
+                with (
+                    mock.patch.object(
+                        gui, "decode_video_frame", side_effect=RuntimeError("ffmpeg failure")
+                    ),
+                    mock.patch.object(gui.messagebox, "showerror") as mock_err,
+                ):
+                    ok = app._load_image_preview(bad_vid)
+                self.assertFalse(ok)
+                mock_err.assert_called_once()
+        finally:
+            app.destroy()
+
+    def test_drop_rejects_mixed_image_and_video_batch(self):
+        from PIL import Image
+
+        app = self._make_app({"mode": "Single Image"})
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                img_path = os.path.join(td, "photo.png")
+                vid_path = os.path.join(td, "clip.mp4")
+                Image.new("RGB", (32, 32), color=(1, 2, 3)).save(img_path)
+                Path(vid_path).write_bytes(b"dummy")
+                event = mock.MagicMock()
+                event.data = f"{{{img_path}}} {{{vid_path}}}"
+                with mock.patch.object(gui.messagebox, "showwarning") as mock_warn:
+                    app._on_drop(event)
+                mock_warn.assert_called_once()
+                self.assertEqual(app._job_queue, [])
+                self.assertEqual(app._mode_var.get(), "Single Image")
+        finally:
+            app.destroy()
+
+    def test_stopped_queue_card_without_outputs_does_not_bind_view_output(self):
+        app = self._make_app()
+        try:
+            stopped_empty = GenerationJob(
+                id=1,
+                image_path="in.png",
+                model_key="googlenet",
+                layer_spec="inception4c",
+                iterations=10,
+                octaves=1,
+                octave_scale=1.4,
+                lr=0.02,
+                size=512,
+                jitter=16,
+                out_dir="out",
+                mode="Single Image",
+                status="Stopped",
+                output_path=None,
+                frames_dir=None,
+            )
+            app._job_queue = [stopped_empty]
+            app._refresh_queue_ui()
+            cards = app._queue_inner.winfo_children()
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(cards[0].bind("<Button-1>"), "")
+        finally:
+            app.destroy()
+
+    def test_slider_nudge_allowed_while_process_is_running(self):
+        app = self._make_app()
+        try:
+            app._proc = mock.MagicMock()
+            app._proc.poll.return_value = None
+            iter_item = next(item for item in app._slider_registry if item.var == app._iterations)
+            app._iterations.set(15)
+            iter_item.nudge(1)
+            self.assertEqual(app._iterations.get(), 16)
+        finally:
+            app._proc = None
+            app.destroy()
+
+    def test_save_video_waits_for_preview_loader_and_preserves_unrelated_output_path(self):
+        from PIL import Image
+
+        app = self._make_app()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                frames = os.path.join(td, "frames")
+                os.makedirs(frames)
+                Image.new("RGB", (32, 32), color=(10, 20, 30)).save(
+                    os.path.join(frames, "frame_000001.png")
+                )
+                target_mp4 = os.path.join(td, "export.mp4")
+                other_png = os.path.join(td, "still.png")
+
+                app._video_frames_dir = frames
+                app._video_frames_count = 1
+                app._video_frames_fps = 15.0
+                app._video_frames_job_id = 7
+                app._video_kind = "mp4"
+                app._video_mp4 = target_mp4
+                app._output_path = other_png
+
+                fake_proc = mock.MagicMock()
+                fake_proc.poll.return_value = None
+                fake_proc.pid = 99999
+                fake_proc.stdout = None
+                with (
+                    mock.patch.object(
+                        app._video_loader, "wait_idle", return_value=True
+                    ) as mock_wait_idle,
+                    mock.patch.object(gui.filedialog, "asksaveasfilename", return_value=target_mp4),
+                    mock.patch.object(app, "_start_encode_process", return_value=fake_proc),
+                    mock.patch.object(app, "_run_video_encode"),
+                ):
+                    app._on_save_video_click()
+
+                mock_wait_idle.assert_called_once()
+                self.assertEqual(app._output_path, other_png)
+
+                with mock.patch.object(gui.messagebox, "showerror"):
+                    app._finish_video_encode(1, "failed\n", target_mp4, 7)
+                self.assertEqual(app._output_path, other_png)
+                app._encode_proc = None
+                app._video_save_in_progress = False
+        finally:
+            app.destroy()
 
 
 if __name__ == "__main__":

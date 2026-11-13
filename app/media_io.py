@@ -14,6 +14,8 @@ from numpy.typing import NDArray
 from PIL import Image, ImageOps
 from torch import Tensor
 
+from .model_data import COMPLETE_SUFFIX
+
 MediaPath = str | os.PathLike[str]
 ImageSize = tuple[int, int]
 RGBFrame = NDArray[np.uint8]
@@ -127,7 +129,7 @@ def publish_media(temp_out: MediaPath, out_path: MediaPath, what: str = "video")
     cleanup would otherwise delete the preserved temp. A hard kill mid-publish
     also leaves them behind for manual recovery.
     """
-    marker = os.fspath(temp_out) + ".complete"
+    marker = os.fspath(temp_out) + COMPLETE_SUFFIX
     marker_written = _write_completion_marker(marker)
     try:
         os.replace(temp_out, out_path)

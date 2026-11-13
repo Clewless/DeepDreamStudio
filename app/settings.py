@@ -21,6 +21,8 @@ MAX_RECENT_FILES = 10
 DEFAULTS: dict[str, Any] = {
     "model_key": "vgg16",
     "layer_key": None,  # None = use model's recommended layer
+    "layer_mode": "Single Layer",
+    "custom_layers": "",
     "iterations": None,  # None = use model defaults
     "octaves": None,
     "octave_scale": None,
@@ -30,10 +32,12 @@ DEFAULTS: dict[str, Any] = {
     "out_dir": "",
     "mode": "Single Image",
     "single_image_iters": None,
+    "single_image_octaves": None,
     "guidance_mode": "Unguided",
     "guide_path": "",
     "target_class": "",
     "video_quality": "Balanced",
+    "video_quality_preset": "Balanced",
     "video_crf": 17,
     "zoom_frames": 60,
     "zoom_scale": 1.03,

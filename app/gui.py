@@ -1,7 +1,7 @@
 """DeepDream Studio GUI: standard-Tkinter frontend for the DeepDream CLI.
 
 Drag & drop or browse for an image, tweak parameters, watch live progress, and
-preview the output without the command line. Uses Tkinter, Pillow and imageio;
+preview the output without the command line. Uses Tkinter and Pillow;
 it never imports torch itself, since each job runs the CLI in a subprocess.
 
 Usage (from the repository root):
@@ -10,7 +10,6 @@ Usage (from the repository root):
 
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -20,8 +19,6 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any, Literal, cast
 
-import imageio
-import imageio.v3 as iio
 from PIL import Image, ImageOps
 
 from . import __version__
@@ -49,6 +46,7 @@ from .gui_helpers import (
     clamp_zoom,
     count_saved_video_frames,
     create_split_image,
+    decode_video_frame,
     draw_zoom_focus_marker,
     extract_output_path,
     fit_zoom_for,
@@ -102,11 +100,13 @@ from .gui_widgets import (
 )
 from .imagenet_categories import lookup_category
 from .model_data import (
+    COMPLETE_SUFFIX,
     DEFAULT_MODEL_KEY,
     MAX_NAME_LEN,
     MODEL_BY_LABEL,
     MODEL_KEYS,
     MODEL_META,
+    PID_TEMP_RE,
     VIDEO_EXTENSIONS,
     filename_stem_error,
     layer_display_list,
@@ -121,11 +121,6 @@ __all__ = ["DeepDreamGUI", "main"]
 # Ordered model display labels for the model dropdown.
 MODEL_LABELS = [MODEL_META[k]["label"] for k in MODEL_KEYS]
 
-# Temp names written by media_io.atomic_tmp_path and the video writers. Used to
-# recognize recovery sidecars left behind by any process, not just this pid.
-_TEMP_NAME_RE = re.compile(r"\.p\d+\.tmp$|\.p\d+\.(?:remux\.)?temp\.mp4$", re.IGNORECASE)
-_COMPLETE_MARKER = ".complete"
-
 
 def _remove_unprotected_files(root: str) -> bool:
     """Delete files under root, keeping completed outputs and their sidecars.
@@ -139,11 +134,11 @@ def _remove_unprotected_files(root: str) -> bool:
         names = set(filenames)
         for name in filenames:
             path = os.path.join(dirpath, name)
-            if name.lower().endswith(_COMPLETE_MARKER):
-                if name[: -len(_COMPLETE_MARKER)] in names:
+            if name.lower().endswith(COMPLETE_SUFFIX):
+                if name[: -len(COMPLETE_SUFFIX)] in names:
                     kept = True
                     continue
-            elif name + _COMPLETE_MARKER in names:
+            elif name + COMPLETE_SUFFIX in names:
                 kept = True
                 continue
             try:
@@ -375,23 +370,18 @@ class DeepDreamGUI(
         else:
             layer_display = MODEL_META[saved_model_key]["recommended"]
         self._layer_var = tk.StringVar(value=layer_display)
+
+        def _setting_or(key, default):
+            val = self._settings.get(key)
+            return val if val is not None else default
+
         # Restore parameters: saved value, or model default.
-        self._iterations = tk.IntVar(value=self._settings.get("iterations") or _defs["iterations"])
-        self._octaves = tk.IntVar(
-            value=self._settings.get("octaves")
-            if self._settings.get("octaves") is not None
-            else _defs["octaves"]
-        )
-        self._octave_scale = tk.DoubleVar(
-            value=self._settings.get("octave_scale") or _defs["octave_scale"]
-        )
-        self._lr = tk.DoubleVar(value=self._settings.get("lr") or _defs["lr"])
-        self._size = tk.IntVar(value=self._settings.get("size") or _defs["size"])
-        self._jitter = tk.IntVar(
-            value=self._settings.get("jitter")
-            if self._settings.get("jitter") is not None
-            else _defs["jitter"]
-        )
+        self._iterations = tk.IntVar(value=_setting_or("iterations", _defs["iterations"]))
+        self._octaves = tk.IntVar(value=_setting_or("octaves", _defs["octaves"]))
+        self._octave_scale = tk.DoubleVar(value=_setting_or("octave_scale", _defs["octave_scale"]))
+        self._lr = tk.DoubleVar(value=_setting_or("lr", _defs["lr"]))
+        self._size = tk.IntVar(value=_setting_or("size", _defs["size"]))
+        self._jitter = tk.IntVar(value=_setting_or("jitter", _defs["jitter"]))
         self._save_frames = tk.BooleanVar(value=bool(self._settings.get("save_frames", False)))
         self._no_cuda = tk.BooleanVar(value=bool(self._settings.get("no_cuda", False)))
         self._custom_name = tk.StringVar()
@@ -413,6 +403,20 @@ class DeepDreamGUI(
                 self._saved_single_image_iters = parsed_iters
         elif saved_mode == "Single Image":
             self._saved_single_image_iters = self._iterations.get()
+
+        saved_single_octaves = self._settings.get("single_image_octaves")
+        self._saved_single_image_octaves = int(_defs["octaves"])
+        if saved_single_octaves is not None:
+            try:
+                parsed_octaves = int(saved_single_octaves)
+            except (TypeError, ValueError):
+                parsed_octaves = -1
+            if parsed_octaves >= 0:
+                self._saved_single_image_octaves = parsed_octaves
+        elif saved_mode == "Single Image":
+            self._saved_single_image_octaves = self._octaves.get()
+        if saved_mode in ("Dream Zoom", "Dream Video") and self._octaves.get() == 0:
+            self._octaves.set(1)
         self._preset_var = tk.StringVar(value="Select a preset...")
 
         # Guidance
@@ -431,30 +435,39 @@ class DeepDreamGUI(
 
         # Multi-layer
         self._init_layer_state()
+        saved_layer_mode = self._settings.get("layer_mode", "Single Layer")
+        saved_custom_layers_raw = str(self._settings.get("custom_layers") or "").strip()
+        valid_model_layers = {k for k, _ in MODEL_META[saved_model_key]["layers"]}
+        valid_custom_layers = [
+            lay.strip()
+            for lay in saved_custom_layers_raw.split(",")
+            if lay.strip() in valid_model_layers
+        ]
+        if saved_layer_mode == "Multi-Layer" and valid_custom_layers:
+            self._layer_mode_var.set("Multi-Layer")
+            self._custom_layers_var.set(",".join(valid_custom_layers))
 
         # Video & animation options
         self._timelapse = tk.BooleanVar(value=bool(self._settings.get("timelapse", False)))
-        self._zoom_frames = tk.IntVar(value=self._settings.get("zoom_frames") or 60)
-        self._zoom_scale = tk.DoubleVar(value=self._settings.get("zoom_scale") or 1.03)
-        self._zoom_rot = tk.DoubleVar(value=self._settings.get("zoom_rot") or 0.0)
-        self._zoom_fps = tk.IntVar(value=self._settings.get("zoom_fps") or 30)
-        self._zoom_cx = tk.DoubleVar(
-            value=self._settings.get("zoom_cx")
-            if self._settings.get("zoom_cx") is not None
-            else 0.5
-        )
-        self._zoom_cy = tk.DoubleVar(
-            value=self._settings.get("zoom_cy")
-            if self._settings.get("zoom_cy") is not None
-            else 0.5
-        )
-        self._video_blend = tk.DoubleVar(value=self._settings.get("video_blend") or 0.5)
+        self._zoom_frames = tk.IntVar(value=_setting_or("zoom_frames", 60))
+        self._zoom_scale = tk.DoubleVar(value=_setting_or("zoom_scale", 1.03))
+        self._zoom_rot = tk.DoubleVar(value=_setting_or("zoom_rot", 0.0))
+        self._zoom_fps = tk.IntVar(value=_setting_or("zoom_fps", 30))
+        self._zoom_cx = tk.DoubleVar(value=_setting_or("zoom_cx", 0.5))
+        self._zoom_cy = tk.DoubleVar(value=_setting_or("zoom_cy", 0.5))
+        self._video_blend = tk.DoubleVar(value=_setting_or("video_blend", 0.5))
         self._init_video_export_state()
         # Restore video quality settings.
         saved_vq = self._settings.get("video_quality", "Balanced")
+        saved_vq_preset = self._settings.get("video_quality_preset", "Balanced")
+        if saved_vq_preset not in ("Small", "Balanced", "Lossless"):
+            saved_vq_preset = "Balanced"
         if saved_vq in ("Small", "Balanced", "Lossless"):
             self._video_quality_var.set(saved_vq)
             self._video_quality_preset = saved_vq
+        elif saved_vq == "Custom":
+            self._video_quality_var.set("Custom")
+            self._video_quality_preset = saved_vq_preset
         saved_crf = self._settings.get("video_crf")
         if saved_crf is not None:
             try:
@@ -524,20 +537,28 @@ class DeepDreamGUI(
         # Additional UI and viewer state
         self._last_render_view_size = None
         # Load TkDND into this window's tcl interpreter BEFORE building the UI
-        global _DND_AVAILABLE
-        if _DND_AVAILABLE:
+        self._dnd_available = _DND_AVAILABLE
+        if self._dnd_available:
             try:
                 tkinterdnd2.TkinterDnD._require(self)
             except (tk.TclError, RuntimeError, AttributeError):
-                _DND_AVAILABLE = False  # fall back to click-only gracefully
+                self._dnd_available = False  # fall back to click-only gracefully
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_ui()
+        self._update_layer_ui()
+        self._on_video_crf_changed()
         self._on_mode_change(saved_mode)
         self._on_guidance_change(saved_guidance)
-        if saved_guidance == "Guide Image":
-            self._load_guide_preview(saved_guide_path)
-        elif saved_guidance == "Target Class":
+        if (
+            saved_guide_path
+            and os.path.isfile(saved_guide_path)
+            and not self._load_guide_preview(saved_guide_path, show_errors=False)
+            and saved_guidance == "Guide Image"
+        ):
+            self._guidance_mode_var.set("Unguided")
+            self._on_guidance_change("Unguided")
+        if lookup_category(saved_target_class) is not None:
             self._target_class_var.set(saved_target_class)
 
         self.bind("<Left>", lambda e: self._on_arrow_nudge(-1, e))
@@ -673,9 +694,11 @@ class DeepDreamGUI(
         try:
             model_key = MODEL_BY_LABEL.get(self._model_var.get(), DEFAULT_MODEL_KEY)
             settings["model_key"] = model_key
-            # Save layer key (not display label).
+            # Save layer key (not display label) and multi-layer state.
             layer_map = layer_value_map(model_key)
             settings["layer_key"] = layer_map.get(self._layer_var.get())
+            settings["layer_mode"] = self._layer_mode_var.get()
+            settings["custom_layers"] = self._custom_layers_var.get()
             settings["iterations"] = self._iterations.get()
             settings["octaves"] = self._octaves.get()
             settings["octave_scale"] = self._octave_scale.get()
@@ -688,6 +711,11 @@ class DeepDreamGUI(
                 self._iterations.get()
                 if self._mode_var.get() == "Single Image"
                 else self._saved_single_image_iters
+            )
+            settings["single_image_octaves"] = (
+                self._octaves.get()
+                if self._mode_var.get() == "Single Image"
+                else self._saved_single_image_octaves
             )
             settings["guidance_mode"] = self._guidance_mode_var.get()
             settings["guide_path"] = self._guide_path.get()
@@ -703,6 +731,7 @@ class DeepDreamGUI(
             settings["zoom_cy"] = self._zoom_cy.get()
             settings["video_blend"] = self._video_blend.get()
             settings["video_quality"] = self._video_quality_var.get()
+            settings["video_quality_preset"] = self._video_quality_preset
             settings["video_crf"] = self._video_crf.get()
             # Save window geometry.
             try:
@@ -746,15 +775,6 @@ class DeepDreamGUI(
     # UI construction
 
     def _build_ui(self):
-        try:
-            self.unbind_class("TCombobox", "<MouseWheel>")
-            self.unbind_class("TCombobox", "<Button-4>")
-            self.unbind_class("TCombobox", "<Button-5>")
-            self.unbind_class("TSpinbox", "<MouseWheel>")
-            self.unbind_class("TSpinbox", "<Button-4>")
-            self.unbind_class("TSpinbox", "<Button-5>")
-        except tk.TclError:
-            pass
         self.grid_columnconfigure(0, weight=0, minsize=340)
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -769,8 +789,6 @@ class DeepDreamGUI(
             self,
             width=340,
             fg_color=BG_PANEL,
-            scrollbar_button_color=BG_CARD,
-            scrollbar_button_hover_color=BORDER,
         )
         sb_outer.grid(row=0, column=0, sticky="nsew")
         sb_outer.grid_columnconfigure(0, weight=1)
@@ -828,14 +846,7 @@ class DeepDreamGUI(
             sb,
             variable=self._preset_var,
             values=presets_for_model(_init_model_key),
-            fg_color=BG_CARD,
-            button_color=ACCENT,
-            button_hover_color=ACCENT_HOVER,
-            dropdown_fg_color=BG_CARD,
-            dropdown_hover_color=BORDER,
             font=ModernFont(family="Segoe UI", size=11),
-            text_color=TEXT_MAIN,
-            height=32,
             command=self._on_preset_change,
         )
         self._preset_menu.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 8))
@@ -869,7 +880,7 @@ class DeepDreamGUI(
             self._drop_zone.bind("<Button-2>", self._show_drop_zone_menu)
         self._drop_zone.bind("<Enter>", lambda e: self._drop_zone.configure(fg_color=BORDER))
         self._drop_zone.bind("<Leave>", lambda e: self._drop_zone.configure(fg_color=BG_PANEL))
-        if _DND_AVAILABLE:
+        if self._dnd_available:
             try:
                 self._drop_zone.drop_target_register(DND_FILES)
                 self._drop_zone.dnd_bind("<<Drop>>", self._on_drop)
@@ -943,9 +954,24 @@ class DeepDreamGUI(
         self._guide_drop_zone.bind(
             "<Leave>", lambda e: self._guide_drop_zone.configure(fg_color=BG_PANEL)
         )
+        if self._dnd_available:
+            try:
+                self._guide_drop_zone.drop_target_register(DND_FILES)
+                self._guide_drop_zone.dnd_bind("<<Drop>>", self._on_guide_drop)
+                self._guide_drop_zone.dnd_bind(
+                    "<<DragEnter>>",
+                    lambda e: self._guide_drop_zone.configure(fg_color=BORDER),
+                )
+                self._guide_drop_zone.dnd_bind(
+                    "<<DragLeave>>",
+                    lambda e: self._guide_drop_zone.configure(fg_color=BG_PANEL),
+                )
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
         Tooltip(
             self._guide_drop_zone,
-            "Reference image. Activations from this image are used as the optimization target.",
+            "Reference image. Click to browse or drop an image file here; "
+            "activations from this image are used as the optimization target.",
         )
 
         self._guide_path_label = ModernLabel(
@@ -972,14 +998,7 @@ class DeepDreamGUI(
             model_card,
             variable=self._model_var,
             values=MODEL_LABELS,
-            fg_color=BG_PANEL,
-            button_color=ACCENT,
-            button_hover_color=ACCENT_HOVER,
-            dropdown_fg_color=BG_CARD,
-            dropdown_hover_color=BORDER,
             font=ModernFont(family="Segoe UI", size=12),
-            text_color=TEXT_MAIN,
-            height=36,
             command=self._on_model_change,
         )
         self._model_menu.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
@@ -1257,7 +1276,6 @@ class DeepDreamGUI(
             border_color=BORDER,
             text_color=TEXT_MAIN,
             font=ModernFont(family="Segoe UI", size=11),
-            height=30,
         )
         out_dir_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         Tooltip(out_dir_entry, "Folder where dreamed images, videos, and timelapses are saved.")
@@ -1290,7 +1308,6 @@ class DeepDreamGUI(
             border_color=BORDER,
             text_color=TEXT_MAIN,
             font=ModernFont(family="Segoe UI", size=11),
-            height=30,
         )
         custom_name_entry.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
         Tooltip(
@@ -1304,9 +1321,6 @@ class DeepDreamGUI(
             variable=self._timelapse,
             text_color=TEXT_LABEL,
             font=ModernFont(family="Segoe UI", size=12),
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            checkmark_color=TEXT_MAIN,
             command=self._on_timelapse_toggle,
         )
         self._timelapse_cb.grid(row=4, column=0, sticky="w", padx=12, pady=(0, 4))
@@ -1320,9 +1334,6 @@ class DeepDreamGUI(
             variable=self._save_frames,
             text_color=TEXT_LABEL,
             font=ModernFont(family="Segoe UI", size=12),
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            checkmark_color=TEXT_MAIN,
         )
         self._save_frames_cb.grid(row=5, column=0, sticky="w", padx=12, pady=(0, 4))
         Tooltip(
@@ -1336,9 +1347,6 @@ class DeepDreamGUI(
             variable=self._no_cuda,
             text_color=TEXT_LABEL,
             font=ModernFont(family="Segoe UI", size=12),
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            checkmark_color=TEXT_MAIN,
         )
         no_cuda_cb.grid(row=6, column=0, sticky="w", padx=12, pady=(0, 12))
         Tooltip(
@@ -1372,7 +1380,12 @@ class DeepDreamGUI(
                 else:
                     self._iterations.set(base_iters)
             if "octaves" in defaults:
-                self._octaves.set(defaults["octaves"])
+                base_octaves = defaults["octaves"]
+                self._saved_single_image_octaves = base_octaves
+                if self._mode_var.get() in ("Dream Zoom", "Dream Video") and base_octaves == 0:
+                    self._octaves.set(1)
+                else:
+                    self._octaves.set(base_octaves)
             if "octave_scale" in defaults:
                 self._octave_scale.set(defaults["octave_scale"])
             if "lr" in defaults:
@@ -1464,7 +1477,6 @@ class DeepDreamGUI(
             values=["Dream", "Slide Reveal", "Original"],
             command=self._on_compare_mode_change,
             font=ModernFont(family="Segoe UI", size=11),
-            height=26,
             selected_color=BORDER,
             selected_hover_color=BORDER,
         )
@@ -1688,12 +1700,7 @@ class DeepDreamGUI(
         )
         self._status_label.grid(row=0, column=0, padx=(0, 6))
 
-        self._progress = ModernProgressBar(
-            prog_row,
-            fg_color=BG_CARD,
-            progress_color=ACCENT,
-            height=6,
-        )
+        self._progress = ModernProgressBar(prog_row)
         self._progress.grid(row=0, column=1, sticky="ew")
         self._progress.set(0)
 
@@ -1713,7 +1720,6 @@ class DeepDreamGUI(
             values=["Console Output", "Queue (0)"],
             command=self._on_bottom_tab_change,
             font=ModernFont(family="Segoe UI", size=11, weight="bold"),
-            height=26,
             selected_color=BORDER,
             selected_hover_color=BORDER,
         )
@@ -1798,8 +1804,6 @@ class DeepDreamGUI(
         self._queue_scroll = ModernScrollableFrame(
             self._queue_container,
             fg_color=BG_PANEL,
-            scrollbar_button_color=BG_CARD,
-            scrollbar_button_hover_color=BORDER,
         )
         self._queue_scroll.grid(row=0, column=0, sticky="nsew")
         self._queue_scroll.grid_columnconfigure(0, weight=1)
@@ -1846,24 +1850,31 @@ class DeepDreamGUI(
         prev_mode = self._previous_mode
         video_modes = ("Dream Zoom", "Dream Video")
 
-        # Decimate iterations when switching from Single Image to a Video mode
+        # Decimate iterations (and default octaves to 1) when switching from Single Image to a Video mode
         if prev_mode == "Single Image" and mode in video_modes:
             cur_iters = self._iterations.get()
             self._saved_single_image_iters = cur_iters
             new_iters = max(1, int(round(cur_iters / 10.0)))
             self._iterations.set(new_iters)
+            cur_octaves = self._octaves.get()
+            self._saved_single_image_octaves = cur_octaves
+            if cur_octaves == 0:
+                self._octaves.set(1)
             self._refresh_slider_labels()
             self._log_msg(
                 f"Mode switched to {mode}: Model iterations adjusted to {new_iters} "
                 f"(1/10th of single-image iterations to compensate for video accumulation)\n",
                 color=ACCENT,
             )
-        # Restore iterations when switching from Video mode back to Single Image
+        # Restore iterations (and octaves) when switching from Video mode back to Single Image
         elif prev_mode in video_modes and mode == "Single Image":
             saved_iters = self._saved_single_image_iters
             if saved_iters is None or saved_iters < 1:
                 saved_iters = max(1, self._iterations.get() * 10)
             self._iterations.set(saved_iters)
+            saved_octaves = getattr(self, "_saved_single_image_octaves", None)
+            if saved_octaves is not None and saved_octaves >= 0:
+                self._octaves.set(saved_octaves)
             self._refresh_slider_labels()
             self._log_msg(
                 f"Mode switched to Single Image: Restored model iterations to {saved_iters}\n",
@@ -1879,19 +1890,12 @@ class DeepDreamGUI(
             self._zoom_frame.grid(row=16, column=0, sticky="ew", padx=16, pady=(0, 8))
             self._timelapse_cb.grid_remove()
             self._save_frames_cb.grid_remove()
-            # Timelapse/frames only apply to single-image runs; drop stale
-            # values so they can't leak into Zoom/Video jobs (their checkboxes
-            # are hidden here, so a leftover True would be invisible state).
-            self._timelapse.set(False)
-            self._save_frames.set(False)
             if not self._image_path.get():
                 self._drop_zone.configure(text=self._drop_zone_placeholder())
         elif mode == "Dream Video":
             self._video_frame.grid(row=16, column=0, sticky="ew", padx=16, pady=(0, 8))
             self._timelapse_cb.grid_remove()
             self._save_frames_cb.grid_remove()
-            self._timelapse.set(False)
-            self._save_frames.set(False)
             if not self._image_path.get():
                 self._drop_zone.configure(text=self._drop_zone_placeholder())
         else:
@@ -2015,7 +2019,12 @@ class DeepDreamGUI(
             else:
                 self._iterations.set(base_iters)
         if "octaves" in p:
-            self._octaves.set(p["octaves"])
+            base_octaves = p["octaves"]
+            self._saved_single_image_octaves = base_octaves
+            if self._mode_var.get() in ("Dream Zoom", "Dream Video") and base_octaves == 0:
+                self._octaves.set(1)
+            else:
+                self._octaves.set(base_octaves)
         if "octave_scale" in p:
             self._octave_scale.set(p["octave_scale"])
         if "lr" in p:
@@ -2035,6 +2044,7 @@ class DeepDreamGUI(
             self._guide_frame.grid(row=9, column=0, sticky="ew", padx=16, pady=(0, 8))
         elif mode == "Target Class":
             self._class_frame.grid(row=9, column=0, sticky="ew", padx=16, pady=(0, 8))
+        self._update_layer_ui()
 
     # Image & Media browsing / preview
 
@@ -2060,8 +2070,21 @@ class DeepDreamGUI(
         if len(media_paths) == 1:
             self._load_image_preview(media_paths[0])
         else:
-            # Multi-file drop: load the first into preview, and queue all of them
-            self._load_image_preview(media_paths[0])
+            has_video = any(Path(p).suffix.lower() in VIDEO_EXTENSIONS for p in media_paths)
+            has_image = any(Path(p).suffix.lower() not in VIDEO_EXTENSIONS for p in media_paths)
+            if has_video and has_image:
+                self._drop_zone.configure(fg_color=BG_PANEL)
+                messagebox.showwarning(
+                    "Mixed Media Drop",
+                    "Please drop either images or video files together, not a mix of both.",
+                )
+                return
+
+            # Multi-file drop: load the first into preview before changing mode
+            # or queuing, so an unreadable first file leaves the UI untouched.
+            if not self._load_image_preview(media_paths[0]):
+                self._drop_zone.configure(fg_color=BG_PANEL)
+                return
 
             # Validate guidance settings once before queuing to avoid
             # showing a blocking modal dialog for every single file.
@@ -2084,6 +2107,14 @@ class DeepDreamGUI(
                         "Please select or search for an ImageNet target category before batch queuing.",
                     )
                     return
+                if lookup_category(target_class) is None:
+                    self._drop_zone.configure(fg_color=BG_PANEL)
+                    messagebox.showwarning(
+                        "Unknown Target Class",
+                        f"'{target_class}' is not a recognized ImageNet category.\n\n"
+                        "Pick one from the search box, list, or dropdown.",
+                    )
+                    return
 
             # The filename stem is one global setting, so validate it once
             # here too: otherwise the per-job check in _create_job_from_inputs
@@ -2097,6 +2128,16 @@ class DeepDreamGUI(
                     self._drop_zone.configure(fg_color=BG_PANEL)
                     messagebox.showwarning("Invalid Filename", name_error.removeprefix("Error: "))
                     return
+
+            cur_mode = self._mode_var.get()
+            target_mode = (
+                "Dream Video"
+                if has_video
+                else ("Single Image" if cur_mode == "Dream Video" else cur_mode)
+            )
+            if cur_mode != target_mode:
+                self._mode_var.set(target_mode)
+                self._on_mode_change(target_mode)
 
             queued_count = 0
             for p in media_paths:
@@ -2150,38 +2191,32 @@ class DeepDreamGUI(
                 "Unsupported file",
                 f"Please select an image or video file.\n\nUnsupported: {path}",
             )
-            return
+            return False
         if ext in VIDEO_EXTENSIONS:
             try:
-                first_frame = iio.imread(path, index=0)
-                pil = Image.fromarray(first_frame).convert("RGB")
-            except (OSError, ValueError):
-                try:
-                    reader = imageio.get_reader(path)
-                    try:
-                        pil = Image.fromarray(reader.get_data(0)).convert("RGB")
-                    finally:
-                        reader.close()
-                except (OSError, ValueError) as exc:
-                    messagebox.showerror("Cannot open video", str(exc))
-                    return
+                pil = decode_video_frame(path, 0, raise_on_error=True)
+            except (OSError, ValueError, IndexError, RuntimeError) as exc:
+                messagebox.showerror("Cannot open video", str(exc))
+                return False
+            if pil is None:
+                messagebox.showerror("Cannot open video", f"Could not decode video frame: {path}")
+                return False
         else:
             try:
                 with Image.open(path) as _raw:
                     pil = ImageOps.exif_transpose(_raw).convert("RGB")
             except (OSError, ValueError) as exc:
                 messagebox.showerror("Cannot open image", str(exc))
-                return
+                return False
 
         previous = self._image_path.get().strip()
         if record_history and previous != path:
             # Remember what is being replaced so the drop-zone context menu's
             # Undo action can restore it (None = the empty state).
             self._push_input_history(previous or None)
-        # Track in recent files for the File menu.
+        # Track in recent files for the drop-zone context menu.
         if hasattr(self, "_settings"):
             add_recent_file(self._settings, path)
-            self._refresh_recent_files_menu()
         self._image_path.set(path)
         self._input_pil = pil.copy()
         self._input_pil_path = os.path.normcase(os.path.abspath(path))
@@ -2228,6 +2263,7 @@ class DeepDreamGUI(
             self._preview_label.configure(image="", text="Input loaded \u2014 press \u25b6 Dream")
             self._preview_title.configure(text="Output Preview")
         self._log_msg(f"Loaded: {path}\n")
+        return True
 
     def _drop_zone_placeholder(self):
         mode = self._mode_var.get()
@@ -2320,10 +2356,6 @@ class DeepDreamGUI(
             self._load_recent_file(path)
 
         return _load
-
-    def _refresh_recent_files_menu(self) -> None:
-        """Placeholder for refreshing a persistent recent-files menu (if added later)."""
-        pass
 
     def _load_recent_file(self, path: str) -> None:
         """Load a file from the recent-files list."""
@@ -2438,14 +2470,33 @@ class DeepDreamGUI(
         if path:
             self._load_guide_preview(path)
 
-    def _load_guide_preview(self, path):
+    def _on_guide_drop(self, event):
+        """Handle an image dropped onto the Guide Image drop zone."""
+        paths = parse_dropped_paths(getattr(event, "data", event))
+        self._guide_drop_zone.configure(fg_color=BG_PANEL)
+        if not paths:
+            return
+        valid_paths = [p for p in paths if os.path.isfile(p)]
+        image_paths = [p for p in valid_paths if Path(p).suffix.lower() in IMAGE_EXTENSIONS]
+        if not image_paths:
+            messagebox.showwarning(
+                "Unsupported guide file",
+                "Please drop a valid image file to use as the guide image.",
+            )
+            return
+        self._load_guide_preview(image_paths[0])
+
+    def _load_guide_preview(self, path, show_errors=True):
         path = str(path).strip().strip("\"'")
         try:
             with Image.open(path) as _raw:
                 pil = ImageOps.exif_transpose(_raw).convert("RGB")
         except (OSError, ValueError) as exc:
-            messagebox.showerror("Cannot open guide image", str(exc))
-            return
+            if show_errors:
+                messagebox.showerror("Cannot open guide image", str(exc))
+            else:
+                self._log_msg(f"Ignoring unreadable guide image ({path}): {exc}\n", color=WARNING)
+            return False
         self._guide_path.set(path)
         thumb = pil.copy()
         thumb.thumbnail((260, 60))
@@ -2455,6 +2506,7 @@ class DeepDreamGUI(
         self._guide_drop_zone.configure(image=preview_thumb, text="", width=0, height=0)
         self._guide_drop_zone.image = preview_thumb
         self._log_msg(f"Loaded guide: {path}\n")
+        return True
 
     def _browse_outdir(self):
         d = filedialog.askdirectory(title="Select output folder")
@@ -3192,8 +3244,11 @@ class DeepDreamGUI(
             mode = "Single Image"
 
         iterations = self._iterations.get()
+        octaves = self._octaves.get()
         if mode in ("Dream Zoom", "Dream Video") and ui_mode == "Single Image":
             iterations = max(1, int(round(iterations / 10.0)))
+            if octaves == 0:
+                octaves = 1
         elif mode == "Single Image" and ui_mode in ("Dream Zoom", "Dream Video"):
             saved_iters = self._saved_single_image_iters
             iterations = (
@@ -3201,6 +3256,9 @@ class DeepDreamGUI(
                 if saved_iters is not None and saved_iters >= 1
                 else max(1, iterations * 10)
             )
+            saved_octaves = getattr(self, "_saved_single_image_octaves", None)
+            if saved_octaves is not None and saved_octaves >= 0:
+                octaves = saved_octaves
 
         self._job_counter += 1
         job_id = self._job_counter
@@ -3242,14 +3300,14 @@ class DeepDreamGUI(
             model_key=model_key,
             layer_spec=layer_spec,
             iterations=iterations,
-            octaves=self._octaves.get(),
+            octaves=octaves,
             octave_scale=self._octave_scale.get(),
             lr=self._lr.get(),
             size=self._size.get(),
             jitter=self._jitter.get(),
             out_dir=out_dir,
             mode=cast("Literal['Single Image', 'Dream Zoom', 'Dream Video']", mode),
-            timelapse=self._timelapse.get(),
+            timelapse=bool(self._timelapse.get() and mode == "Single Image"),
             zoom_frames=self._zoom_frames.get(),
             zoom_scale=self._zoom_scale.get(),
             zoom_rot=self._zoom_rot.get(),
@@ -3268,7 +3326,7 @@ class DeepDreamGUI(
             guide_path=guide_path,
             target_class=target_class,
             custom_name=custom_name,
-            save_frames=self._save_frames.get(),
+            save_frames=bool(self._save_frames.get() and mode == "Single Image"),
             no_cuda=self._no_cuda.get(),
             status="Pending",
             frames_dir=frames_dir,
@@ -3469,18 +3527,7 @@ class DeepDreamGUI(
         mtime = self._file_mtime(path)
         pil = None
         if Path(path).suffix.lower() in VIDEO_EXTENSIONS:
-            try:
-                first_frame = iio.imread(path, index=0)
-                pil = Image.fromarray(first_frame).convert("RGB")
-            except (OSError, ValueError):
-                try:
-                    reader = imageio.get_reader(path)
-                    try:
-                        pil = Image.fromarray(reader.get_data(0)).convert("RGB")
-                    finally:
-                        reader.close()
-                except (OSError, ValueError):
-                    pil = None
+            pil = decode_video_frame(path, 0)
         else:
             try:
                 with Image.open(path) as _raw:
@@ -3967,7 +4014,7 @@ class DeepDreamGUI(
             entries = os.listdir(out_dir)
         except OSError:
             return
-        marker_suffix = ".complete"
+        marker_suffix = COMPLETE_SUFFIX
         for name in entries:
             lower = name.lower()
             if lower.endswith(marker_suffix):
@@ -3976,7 +4023,7 @@ class DeepDreamGUI(
                 # Any pid's temp is eligible: a killed earlier process never
                 # gets its own sweep.
                 base = name[: -len(marker_suffix)]
-                if _TEMP_NAME_RE.search(base) and not os.path.exists(os.path.join(out_dir, base)):
+                if PID_TEMP_RE.search(base) and not os.path.exists(os.path.join(out_dir, base)):
                     try:
                         os.remove(os.path.join(out_dir, name))
                     except OSError:
@@ -4440,7 +4487,7 @@ class DeepDreamGUI(
                 retry_btn.grid(row=0, column=3, rowspan=2, padx=(2, 8), pady=4)
                 Tooltip(retry_btn, "Re-queue this job")
 
-            if job.status in ("Done", "Stopped"):
+            if job.status in ("Done", "Stopped") and (job.output_path or cnt > 0):
                 self._bind_job_output(card, job)
                 self._bind_job_output(title_lbl, job)
                 self._bind_job_output(sub_lbl, job)

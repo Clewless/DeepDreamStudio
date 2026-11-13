@@ -3,7 +3,7 @@
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, ImageTk
 
@@ -292,7 +292,6 @@ class ModernFrame(tk.Frame):
         parent,
         fg_color=None,
         bg_color=None,
-        corner_radius=None,
         border_width=None,
         border_color=None,
         width=None,
@@ -301,12 +300,17 @@ class ModernFrame(tk.Frame):
     ):
         bg = bg_color if bg_color is not None else fg_color
         bg = _resolve_bg(parent, bg, BG_DEEP)
+        tkw = _filter_kw(kw, {"padx", "pady", "cursor", "takefocus"})
+        if width is not None:
+            tkw["width"] = int(width)
+        if height is not None:
+            tkw["height"] = int(height)
         super().__init__(
             parent,
             bg=bg,
             bd=0,
             highlightthickness=0,
-            **_filter_kw(kw, {"padx", "pady", "cursor", "takefocus"}),
+            **tkw,
         )
         try:
             bw = int(border_width) if border_width else 0
@@ -332,7 +336,6 @@ class ModernLabel(tk.Label):
         text_color=None,
         fg_color=None,
         bg_color=None,
-        corner_radius=None,
         anchor=None,
         wraplength=None,
         justify=None,
@@ -415,7 +418,6 @@ class ModernButton(tk.Button):
         fg_color=None,
         hover_color=None,
         text_color=None,
-        corner_radius=None,
         border_width=None,
         border_color=None,
         width=None,
@@ -541,12 +543,14 @@ class ModernEntry(tk.Entry):
         text_color=None,
         font=None,
         width=None,
-        height=None,
         state=None,
         **kw,
     ):
         bg = _resolve_bg(parent, fg_color, BG_PANEL)
         fg = text_color if text_color is not None else TEXT_MAIN
+        tkw = _filter_kw(kw, {"show", "justify", "takefocus"})
+        if width is not None:
+            tkw["width"] = int(width)
         super().__init__(
             parent,
             textvariable=None,  # type: ignore[arg-type]
@@ -561,7 +565,7 @@ class ModernEntry(tk.Entry):
             highlightbackground=border_color or BORDER,
             highlightcolor=ACCENT,
             bd=0,
-            **_filter_kw(kw, {"show", "justify", "takefocus"}),
+            **tkw,
         )
         self._placeholder = placeholder_text or ""
         self._var = textvariable
@@ -599,30 +603,50 @@ class ModernEntry(tk.Entry):
             except tk.TclError:
                 pass
 
+    def _with_writable_state(self, fn):
+        cur_state = str(super().cget("state"))
+        if cur_state in ("disabled", "readonly"):
+            super().configure(state="normal")
+            try:
+                fn()
+            finally:
+                restore_state: Literal["disabled", "readonly"] = (
+                    "disabled" if cur_state == "disabled" else "readonly"
+                )
+                super().configure(state=restore_state)
+        else:
+            fn()
+
+    def _apply_placeholder_text(self):
+        super().configure(textvariable="")  # type: ignore[call-overload]
+        super().delete(0, "end")
+        super().insert(0, self._placeholder)
+        super().configure(fg=TEXT_DIM)
+
     def _show_placeholder(self):
         try:
             self._updating_var = True
             self._has_placeholder = True
-            super().configure(textvariable="")  # type: ignore[call-overload]
-            super().delete(0, "end")
-            super().insert(0, self._placeholder)
-            super().configure(fg=TEXT_DIM)
+            self._with_writable_state(self._apply_placeholder_text)
         except tk.TclError:
             pass
         finally:
             self._updating_var = False
+
+    def _apply_clear_placeholder(self):
+        super().delete(0, "end")
+        super().configure(fg=TEXT_MAIN)
+        if self._var is not None:
+            # Re-linking the variable restores its current value; no
+            # explicit insert, which would duplicate that value.
+            super().configure(textvariable=self._var)
 
     def _clear_placeholder(self, _e=None):
         if self._has_placeholder:
             try:
                 self._updating_var = True
                 self._has_placeholder = False
-                super().delete(0, "end")
-                super().configure(fg=TEXT_MAIN)
-                if self._var is not None:
-                    # Re-linking the variable restores its current value; no
-                    # explicit insert, which would duplicate that value.
-                    super().configure(textvariable=self._var)
+                self._with_writable_state(self._apply_clear_placeholder)
             except tk.TclError:
                 pass
             finally:
@@ -662,14 +686,18 @@ class ModernEntry(tk.Entry):
         return super().get()
 
     def insert(self, index, string):
+        if str(super().cget("state")) in ("disabled", "readonly"):
+            return None
         if self._has_placeholder:
             self._clear_placeholder()
         return super().insert(index, string)
 
     def delete(self, first, last=None):
+        if str(super().cget("state")) in ("disabled", "readonly"):
+            return None
         if self._has_placeholder:
             self._clear_placeholder()
-            return
+            return None
         return super().delete(first, last)
 
     def destroy(self):
@@ -685,15 +713,18 @@ class ModernEntry(tk.Entry):
             new_var = kw.pop("textvariable")
             self._trace_id = _detach_var_trace(self._var, self._trace_id)
             self._var = new_var
+            var_val = ""
             if self._var is not None:
                 try:
                     self._trace_id = self._var.trace_add("write", self._on_var_changed)
+                    var_val = self._var.get()
                 except tk.TclError:
-                    pass
-            if not self._has_placeholder and self._var is not None:
-                kw["textvariable"] = self._var
+                    var_val = ""
+            if self._has_placeholder and var_val:
+                self._clear_placeholder()
+            elif not self._has_placeholder:
+                kw["textvariable"] = self._var if self._var is not None else ""
         kw.pop("border_color", None)
-        kw.pop("corner_radius", None)
         if "placeholder_text" in kw:
             self._placeholder = kw.pop("placeholder_text") or ""
             if self._has_placeholder:
@@ -720,10 +751,6 @@ class ModernCheckBox(tk.Checkbutton):
         variable=None,
         font=None,
         text_color=None,
-        fg_color=None,
-        hover_color=None,
-        checkmark_color=None,
-        corner_radius=None,
         state=None,
         command=None,
         **kw,
@@ -761,15 +788,6 @@ class ModernCheckBox(tk.Checkbutton):
     def configure(self, *args, **kw):
         if "text_color" in kw:
             kw["fg"] = kw.pop("text_color")
-        for k in (
-            "fg_color",
-            "hover_color",
-            "checkmark_color",
-            "corner_radius",
-            "border_width",
-            "border_color",
-        ):
-            kw.pop(k, None)
         return super().configure(*args, **kw)
 
     config = configure
@@ -787,8 +805,6 @@ class ModernSegmentedButton(tk.Frame):
         selected_color=None,
         selected_hover_color=None,
         font=None,
-        height=None,
-        corner_radius=None,
         fg_color=None,
         **kw,
     ):
@@ -959,15 +975,7 @@ class ModernOptionMenu(ttk.Combobox):
         variable=None,
         values=None,
         command=None,
-        fg_color=None,
-        button_color=None,
-        button_hover_color=None,
-        dropdown_fg_color=None,
-        dropdown_hover_color=None,
         font=None,
-        text_color=None,
-        corner_radius=None,
-        height=None,
         state="readonly",
         **kw,
     ):
@@ -1074,13 +1082,6 @@ class ModernSlider(ttk.Scale):
         from_=0.0,
         to=1.0,
         command=None,
-        number_of_steps=None,
-        height=None,
-        fg_color=None,
-        progress_color=None,
-        button_color=None,
-        button_hover_color=None,
-        corner_radius=None,
         **kw,
     ):
         _ensure_ttk_style(parent.winfo_toplevel() if parent is not None else None)
@@ -1124,10 +1125,6 @@ class ModernProgressBar(ttk.Progressbar):
     def __init__(
         self,
         parent,
-        fg_color=None,
-        progress_color=None,
-        corner_radius=None,
-        height=None,
         mode="determinate",
         **kw,
     ):
@@ -1164,7 +1161,6 @@ class ModernTextbox(tk.Text):
         fg_color=None,
         text_color=None,
         font=None,
-        corner_radius=None,
         state="normal",
         wrap="word",
         height=None,
@@ -1205,7 +1201,6 @@ class ModernTextbox(tk.Text):
             kw["fg"] = kw.pop("text_color")
         if "fg_color" in kw:
             kw["bg"] = _resolve_bg(self.master, kw.pop("fg_color"), BG_PANEL)
-        kw.pop("corner_radius", None)
         return super().configure(*args, **kw)
 
     config = configure
@@ -1218,16 +1213,16 @@ class ModernScrollableFrame(tk.Frame):
         self,
         parent,
         fg_color=None,
-        corner_radius=None,
-        scrollbar_button_color=None,
-        scrollbar_button_hover_color=None,
         width=None,
         **kw,
     ):
         bg = _resolve_bg(parent, fg_color, BG_PANEL)
         super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
         _ensure_ttk_style(parent.winfo_toplevel() if parent is not None else None)
-        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        canvas_kw: dict[str, Any] = {"bg": bg, "highlightthickness": 0, "bd": 0}
+        if width is not None:
+            canvas_kw["width"] = int(width)
+        self.canvas = tk.Canvas(self, **canvas_kw)
         self.vsb = ttk.Scrollbar(
             self, orient="vertical", command=self.canvas.yview, style="Modern.Vertical.TScrollbar"
         )
@@ -1364,28 +1359,24 @@ class ModernImage(ImageTk.PhotoImage):
     Sized once at construction: a Tk PhotoImage cannot be re-rasterized in
     place, so resizing builds a new ModernImage from the source."""
 
-    def __init__(self, image=None, light_image=None, dark_image=None, size=None, **kw):
-        pil = (
-            image if image is not None else (dark_image if dark_image is not None else light_image)
-        )
+    def __init__(self, image=None, size=None):
+        pil = image
         self._size = tuple(size) if size else None
         if pil is not None and self._size:
+            target = (max(1, int(self._size[0])), max(1, int(self._size[1])))
+            self._size = target
             try:
-                if pil.size != self._size:
-                    pil = pil.copy()
-                    pil.thumbnail((self._size[0] or 1, self._size[1] or 1))
-                    pil = (
-                        pil.resize(
-                            (max(1, self._size[0]), max(1, self._size[1])),
-                            getattr(Image, "Resampling", Image).LANCZOS,
-                        )
-                        if pil.size != self._size
-                        else pil
+                if pil.size != target:
+                    pil = pil.resize(
+                        target,
+                        getattr(Image, "Resampling", Image).LANCZOS,
                     )
             except (OSError, ValueError):
                 pass
         elif pil is None and self._size:
-            pil = Image.new("RGB", (max(1, self._size[0]), max(1, self._size[1])), (24, 24, 24))
+            target = (max(1, int(self._size[0])), max(1, int(self._size[1])))
+            self._size = target
+            pil = Image.new("RGB", target, (24, 24, 24))
         if self._size is None and pil is not None:
             try:
                 self._size = tuple(pil.size)
@@ -1605,10 +1596,6 @@ class _SliderRow:
             self.frame,
             from_=0.0,
             to=1.0,
-            fg_color=BG_PANEL,
-            progress_color=ACCENT,
-            button_color=ACCENT,
-            button_hover_color=ACCENT_HOVER,
             command=self._on_slider_change,
         )
         self.sl.set(self.to_t(var.get()))
@@ -1651,8 +1638,6 @@ class _SliderRow:
         )
 
     def nudge(self, delta=1):
-        if self.gui._proc and self.gui._proc.poll() is None:
-            return
         try:
             cur = self.var.get()
         except tk.TclError:

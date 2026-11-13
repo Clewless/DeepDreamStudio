@@ -15,7 +15,15 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from .model_data import VIDEO_EXTENSIONS, VIDEO_FRAMES_META
+from .model_data import (
+    COMPLETE_SUFFIX,
+    FRAMES_DIR_RE,
+    PID_TEMP_RE,
+    SEQUENCE_TEMP_RE,
+    VIDEO_EXTENSIONS,
+    VIDEO_FRAMES_META,
+    list_video_frames,
+)
 
 # This package's directory, and the repository root that holds .venv, out/, and
 # the launchers. Both are resolved from this file so they stay correct no matter
@@ -379,15 +387,6 @@ def terminate_process(proc: Any, force: bool = False) -> None:
         pass
 
 
-# Pid-qualified atomic-save temps: "shot.png.p1234.tmp", "clip.mp4.p1234.temp.mp4"
-# and "clip.mp4.p1234.remux.temp.mp4". The pid says which process owns them.
-_PID_TEMP_RE = re.compile(r"\.p(\d+)\.(?:tmp|(?:remux\.)?temp\.mp4)$", re.IGNORECASE)
-# Frames directory naming: frames_job<id>_p<pid>.
-_FRAMES_DIR_RE = re.compile(r"^frames_job\d+_p(\d+)$", re.IGNORECASE)
-# Atomic-save leftover from a sequence frame write; no pid in the name, so it
-# belongs to whatever process owned the frames_job*_p<pid> directory.
-_SEQUENCE_TEMP_RE = re.compile(r"^\.frame_\d+\.tmp\.png$", re.IGNORECASE)
-_COMPLETE_SUFFIX = ".complete"
 # Temps written this recently are never swept. A live writer keeps refreshing its
 # temp, but its pid may belong to another account or machine that this process
 # cannot see.
@@ -476,17 +475,17 @@ def _sweep_pid_temps(directory: str) -> int:
     removed = 0
     for name in names:
         path = os.path.join(directory, name)
-        if name.lower().endswith(_COMPLETE_SUFFIX):
-            base = name[: -len(_COMPLETE_SUFFIX)]
+        if name.lower().endswith(COMPLETE_SUFFIX):
+            base = name[: -len(COMPLETE_SUFFIX)]
             if (
-                _PID_TEMP_RE.search(base)
+                PID_TEMP_RE.search(base)
                 and not os.path.exists(os.path.join(directory, base))
                 and _remove_file(path)
             ):
                 removed += 1
             continue
-        match = _PID_TEMP_RE.search(name)
-        if match is None or os.path.exists(path + _COMPLETE_SUFFIX):
+        match = PID_TEMP_RE.search(name)
+        if match is None or os.path.exists(path + COMPLETE_SUFFIX):
             continue
         if pid_is_running(int(match.group(1))) or _written_recently(path):
             continue
@@ -527,7 +526,7 @@ def sweep_orphaned_temp_files(*directories: str | os.PathLike | None) -> int:
         except OSError:
             continue
         for name in names:
-            match = _FRAMES_DIR_RE.match(name)
+            match = FRAMES_DIR_RE.match(name)
             if match is None:
                 continue
             frames_dir = os.path.join(root, name)
@@ -545,8 +544,7 @@ def sweep_orphaned_temp_files(*directories: str | os.PathLike | None) -> int:
                 continue
             for entry in entries:
                 is_temp = (
-                    _SEQUENCE_TEMP_RE.match(entry) is not None
-                    or entry == f"{VIDEO_FRAMES_META}.tmp"
+                    SEQUENCE_TEMP_RE.match(entry) is not None or entry == f"{VIDEO_FRAMES_META}.tmp"
                 )
                 if not is_temp:
                     continue
@@ -596,48 +594,7 @@ def newest_media(dir_path: str | Path) -> str | None:
 
 def list_saved_video_frames(frames_dir: str | Path | None) -> list[str]:
     """Return sorted list of saved video frame paths within frames_dir."""
-    if not frames_dir:
-        return []
-    try:
-        names = os.listdir(frames_dir)
-    except OSError:
-        return []
-
-    numbered: list[tuple[int, str]] = []
-    for name in names:
-        m = re.match(r"^frame_(\d+)\.png$", name, re.IGNORECASE)
-        if m:
-            try:
-                numbered.append((int(m.group(1)), name))
-            except ValueError:
-                continue
-    if numbered:
-        numbered.sort()
-        return [os.path.join(str(frames_dir), name) for _, name in numbered]
-
-    octave_frames: list[tuple[int, int, str]] = []
-    for name in names:
-        m = re.match(r"^o(\d+)_i(\d+)\.png$", name, re.IGNORECASE)
-        if m:
-            try:
-                octave_frames.append((int(m.group(1)), int(m.group(2)), name))
-            except ValueError:
-                continue
-    if octave_frames:
-        octave_frames.sort()
-        return [os.path.join(str(frames_dir), name) for _, _, name in octave_frames]
-
-    generic = [
-        n
-        for n in names
-        if n.lower().endswith(".png")
-        and not n.lower().startswith(("_gui_preview", "."))
-        and not n.lower().endswith((".tmp", ".tmp.png"))
-    ]
-    generic.sort(
-        key=lambda text: [int(c) if c.isdigit() else c.lower() for c in re.split(r"(\d+)", text)]
-    )
-    return [os.path.join(str(frames_dir), n) for n in generic]
+    return list_video_frames(frames_dir)
 
 
 def count_saved_video_frames(frames_dir: str | Path | None) -> int:
@@ -725,21 +682,25 @@ class VideoFrameLoader:
         """
         if self._requests.qsize() <= self._max_pending:
             return
-        pending: list[tuple] = []
+        pending: list[tuple | None] = []
         while True:
             try:
                 pending.append(self._requests.get_nowait())
             except queue.Empty:
                 break
+        has_stop = any(req is None for req in pending)
+        reqs = [req for req in pending if req is not None]
         # Keep the newest _max_pending of this job's kind, and every other kind
         # (probes are cheap and rare; frames are the ones that pile up).
         kind = self._last_kind
-        same = [req for req in pending if req[0] == kind]
-        others = [req for req in pending if req[0] != kind]
+        same = [req for req in reqs if req[0] == kind]
+        others = [req for req in reqs if req[0] != kind]
         keep = same[-self._max_pending :]
         dropped = len(same) - len(keep)
         for req in [*others, *keep]:
             self._requests.put(req)
+        if has_stop:
+            self._requests.put(None)
         if dropped:
             with self._lock:
                 self._submitted = max(0, self._submitted - dropped)
@@ -757,7 +718,7 @@ class VideoFrameLoader:
             try:
                 self._dispatch(job)
             except Exception as exc:  # one bad decode must not kill the worker
-                self._on_result(("error", repr(exc)))
+                self._results.put(("error", repr(exc)))
             finally:
                 with self._lock:
                     self._submitted = max(0, self._submitted - 1)
@@ -799,7 +760,7 @@ class VideoFrameLoader:
         self._closed = True
         try:
             self._requests.put_nowait(None)
-        except queue.Empty:
+        except queue.Full:
             pass
         if self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=join_timeout)
@@ -821,6 +782,38 @@ class VideoFrameLoader:
         return False
 
 
+_PROBE_FRAME_SCAN_LIMIT = 2000
+
+
+def decode_video_frame(
+    source: str, index: int = 0, *, raise_on_error: bool = False
+) -> Image.Image | None:
+    """Decode one frame from a video file to an RGB PIL image.
+
+    Returns ``None`` on failure unless *raise_on_error* is True.
+    """
+    import imageio
+    import imageio.v3 as iio
+
+    try:
+        return Image.fromarray(iio.imread(source, index=int(index))).convert("RGB")
+    except (ImportError, OSError, ValueError, IndexError):
+        pass
+    try:
+        reader = imageio.get_reader(source)
+        try:
+            return Image.fromarray(reader.get_data(int(index))).convert("RGB")
+        finally:
+            try:
+                reader.close()
+            except (OSError, RuntimeError, AttributeError):
+                pass
+    except (ImportError, OSError, ValueError, IndexError, RuntimeError):
+        if raise_on_error:
+            raise
+        return None
+
+
 def _decode_frame(kind: str, source: str, index: int):
     """Decode one frame to a PIL RGB image. Returns None on failure."""
     if kind == "frames":
@@ -830,24 +823,7 @@ def _decode_frame(kind: str, source: str, index: int):
         except (OSError, ValueError):
             return None
     if kind == "mp4":
-        import imageio
-        import imageio.v3 as iio
-
-        try:
-            return Image.fromarray(iio.imread(source, index=int(index))).convert("RGB")
-        except (ImportError, OSError, ValueError, IndexError):
-            pass
-        try:
-            reader = imageio.get_reader(source)
-            try:
-                return Image.fromarray(reader.get_data(int(index))).convert("RGB")
-            finally:
-                try:
-                    reader.close()
-                except (OSError, RuntimeError, AttributeError):
-                    pass
-        except (ImportError, OSError, ValueError, IndexError, RuntimeError):
-            return None
+        return decode_video_frame(source, index)
     return None
 
 
@@ -858,25 +834,46 @@ def probe_video(path: str) -> tuple[int, float]:
 
         reader = imageio.get_reader(path)
         try:
+            total: int | float = 0
             try:
-                total = reader.count_frames()  # type: ignore[attr-defined]
+                raw_total = reader.count_frames()  # type: ignore[attr-defined]
+                if (
+                    isinstance(raw_total, (int, float))
+                    and math.isfinite(raw_total)
+                    and raw_total > 0
+                ):
+                    total = int(raw_total)
             except (ValueError, OSError, RuntimeError, AttributeError):
                 total = 0
+            meta: dict[str, Any] = {}
             try:
-                meta = reader.get_meta_data()
+                raw_meta = reader.get_meta_data()
+                if isinstance(raw_meta, dict):
+                    meta = raw_meta
                 fps = float(meta.get("fps", 30.0) or 30.0)
             except (ValueError, OSError, RuntimeError, AttributeError):
+                fps = 30.0
+            if not math.isfinite(fps) or fps <= 0:
                 fps = 30.0
             if not total or total <= 0:
                 # Bounded sequential scan: a header without a frame count
                 # would otherwise have us decode an arbitrarily long file.
                 try:
                     n = 0
+                    exceeded = False
                     for _ in reader:  # type: ignore[attr-defined]
-                        n += 1
-                        if n > 2000:
+                        if n >= _PROBE_FRAME_SCAN_LIMIT:
+                            exceeded = True
                             break
-                    total = n
+                        n += 1
+                    if exceeded:
+                        dur = meta.get("duration")
+                        if isinstance(dur, (int, float)) and math.isfinite(dur) and float(dur) > 0:
+                            total = max(1, int(round(float(dur) * fps)))
+                        else:
+                            total = 0
+                    else:
+                        total = n
                 except (ValueError, OSError, RuntimeError, AttributeError):
                     total = 0
             return int(total or 0), float(fps or 30.0)

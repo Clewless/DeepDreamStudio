@@ -138,7 +138,6 @@ class VideoPlaybackMixin:
             from_=0.0,
             to=1.0,
             command=self._on_video_slider_change,
-            height=12,
         )
         self._video_slider.set(0.0)
         self._video_slider.grid(row=0, column=1, sticky="ew", padx=4, pady=3)
