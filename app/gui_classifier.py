@@ -147,7 +147,7 @@ class TargetClassPanelMixin:
         )
 
         # Initial popular choices for dropdown
-        initial_matches = search_categories("", category_filter="★ Popular")
+        initial_matches = search_categories("", category_filter="Popular")
         init_values = [m[2] for m in initial_matches] or ["#130: flamingo"]
 
         # Dropdown Menu

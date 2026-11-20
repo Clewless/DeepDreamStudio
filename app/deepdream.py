@@ -38,7 +38,6 @@ from .dream_engine import (
     GuideFeatures,
     plan_octaves,
     resize,
-    validate_input_size,
 )
 from .media_io import (
     MEAN,
@@ -774,6 +773,16 @@ def clear_stale_frames(frames_dir: str | os.PathLike | None, allow_delete: bool 
             ) from exc
 
 
+def validate_input_size(
+    h: int, w: int, model_key: str, what: str = "Input image", hint: str | None = None
+) -> None:
+    """CLI adapter around dream_engine.validate_input_size."""
+    try:
+        dream_engine.validate_input_size(h, w, model_key, what=what, hint=hint)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def gradient_ascent(
     model: torch.nn.Module,
     model_key: str,
@@ -785,18 +794,23 @@ def gradient_ascent(
     target_class: int | None = None,
 ) -> tuple[torch.Tensor, float]:
     """Compatibility adapter around the numerical engine's ascent step."""
-    return dream_engine.gradient_ascent(
-        model,
-        model_key,
-        img,
-        targets,
-        lr,
-        jitter,
-        guide_features=guide_features,
-        target_class=target_class,
-        layer_capture=run_to_layers,
-        full_capture=forward_with_activations,
-    )
+    try:
+        return dream_engine.gradient_ascent(
+            model,
+            model_key,
+            img,
+            targets,
+            lr,
+            jitter,
+            guide_features=guide_features,
+            target_class=target_class,
+            layer_capture=run_to_layers,
+            full_capture=forward_with_activations,
+        )
+    except ValueError as exc:
+        if "Guide features" in str(exc):
+            raise
+        raise SystemExit(str(exc)) from None
 
 
 def deepdream(
@@ -864,24 +878,29 @@ def deepdream(
             target_class=target_class,
         )
 
-    return dream_engine.deepdream(
-        model,
-        model_key,
-        img,
-        targets,
-        iterations,
-        lr,
-        octave_scale,
-        num_octaves,
-        jitter,
-        device,
-        guide_features=guide_features,
-        target_class=target_class,
-        callbacks=DreamCallbacks(
-            start=start, note=note, octave=octave, iteration=iteration, octave_end=octave_end
-        ),
-        step=step,
-    )
+    try:
+        return dream_engine.deepdream(
+            model,
+            model_key,
+            img,
+            targets,
+            iterations,
+            lr,
+            octave_scale,
+            num_octaves,
+            jitter,
+            device,
+            guide_features=guide_features,
+            target_class=target_class,
+            callbacks=DreamCallbacks(
+                start=start, note=note, octave=octave, iteration=iteration, octave_end=octave_end
+            ),
+            step=step,
+        )
+    except ValueError as exc:
+        if "Guide features" in str(exc):
+            raise
+        raise SystemExit(str(exc)) from None
 
 
 def resolve_video_quality(video_quality="balanced", crf=None, preset=None):
@@ -1833,12 +1852,14 @@ def _remux_audio(silent_mp4, audio_source, final_out):
             except OSError:
                 pass
         print("Warning: Audio remux failed; output will have no audio track.", flush=True)
-    publish_media(target, final_out)
-    if target is remux_out and os.path.exists(silent_mp4):
-        try:
-            os.remove(silent_mp4)
-        except OSError:
-            pass
+    try:
+        publish_media(target, final_out)
+    finally:
+        if target is remux_out and os.path.exists(silent_mp4):
+            try:
+                os.remove(silent_mp4)
+            except OSError:
+                pass
     return final_out
 
 
@@ -2237,8 +2258,8 @@ def apply_seed(seed: int) -> None:
 
 def _resolve_and_validate_args(
     args: argparse.Namespace,
-) -> tuple[str, list[str], int | None, str | None, int, str, int] | None:
-    """Validate arguments and resolve defaults. Returns None if handled directly."""
+) -> tuple[str, list[str], int | None, str | None, int, str, int]:
+    """Validate arguments and resolve defaults."""
     if args.seed is not None:
         apply_seed(args.seed)
 
@@ -2335,7 +2356,6 @@ def _resolve_and_validate_args(
         )
     if args.encode_audio_from and not args.encode_frames:
         raise SystemExit("Error: --encode-audio-from requires --encode-frames.")
-    fps_explicit = args.zoom_fps is not None
     if args.zoom_fps is None:
         args.zoom_fps = 30
     if not math.isfinite(args.zoom_fps):
@@ -2389,16 +2409,6 @@ def _resolve_and_validate_args(
     except ValueError as exc:
         raise SystemExit(f"Error: {exc}") from None
 
-    if args.encode_frames:
-        _run_encode_frames_mode(
-            args,
-            video_crf,
-            video_preset,
-            fps_explicit=fps_explicit,
-            video_scale=video_scale,
-        )
-        return None
-
     if args.timelapse:
         args.frames = True
 
@@ -2411,7 +2421,8 @@ def _resolve_and_validate_args(
     ):
         print("Note: --frames-dir given without --frames/--timelapse, so it will be ignored.")
 
-    ensure_output_dir(args.out)
+    if not args.encode_frames:
+        ensure_output_dir(args.out)
     return model_key, targets, class_id, class_name, video_crf, video_preset, video_scale
 
 
@@ -2965,7 +2976,15 @@ def _execute_image_plan(
 def _run_encode_frames_cli(args: argparse.Namespace) -> None:
     """Run --encode-frames, announcing a failure on the event stream before it propagates."""
     try:
-        _resolve_and_validate_args(args)
+        fps_explicit = args.zoom_fps is not None
+        _, _, _, _, video_crf, video_preset, video_scale = _resolve_and_validate_args(args)
+        _run_encode_frames_mode(
+            args,
+            video_crf,
+            video_preset,
+            fps_explicit=fps_explicit,
+            video_scale=video_scale,
+        )
     except (SystemExit, Exception):
         emit_event(EV_ERROR)
         raise
@@ -2984,10 +3003,9 @@ def main(argv: list[str] | None = None) -> None:
         _run_encode_frames_cli(args)
         return
 
-    resolved = _resolve_and_validate_args(args)
-    if resolved is None:
-        return
-    model_key, targets, class_id, class_name, video_crf, video_preset, video_scale = resolved
+    model_key, targets, class_id, class_name, video_crf, video_preset, video_scale = (
+        _resolve_and_validate_args(args)
+    )
 
     t_plan_start = time.time()
     image_plan, plan_errors = _build_image_plan(args, model_key, targets, class_id, class_name)

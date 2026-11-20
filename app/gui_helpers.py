@@ -497,13 +497,6 @@ def _sweep_pid_temps(directory: str) -> int:
 def sweep_orphaned_temp_files(*directories: str | os.PathLike | None) -> int:
     """Remove pid-qualified temp files left by crashed or force-killed runs.
 
-    The close-time sweep only runs while a child is still alive and the join that
-    drives it is bounded, so a crash - or a child that outlives that budget -
-    leaves ``<name>.p<pid>.temp.mp4`` and partial frame writes behind. Every
-    later sweep is scoped to one pid or one output path, so nothing revisits
-    them. The startup run covers the default output folder only: a custom folder
-    is not persisted, so one used in an earlier session is not revisited.
-
     Temps owned by a live process are left alone (another instance may be
     writing into the same folder), and so are temps written in the last five
     minutes: a writer on another account or machine can look dead to the pid

@@ -86,7 +86,7 @@ def read_encode_output(
         proc.wait()
         rc = proc.returncode
     except OSError as exc:
-        error = f"Error: could not start video export: {exc}\n"
+        error = f"Error: video export stream failed: {exc}\n"
     except Exception as exc:
         error = f"Error during video export: {exc}\n"
     finally:

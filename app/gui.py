@@ -577,13 +577,19 @@ class DeepDreamGUI(
         that drives it is bounded, so a crash - or a child that outlives that
         budget - leaves ``<name>.p<pid>.temp.mp4`` and partial frame writes
         behind. Every later sweep is scoped to one pid or one output path, so
-        nothing revisits them. Only the default output folder is swept. Temps
-        owned by a live process (another instance in the same folder), temps
-        written in the last few minutes, and ``.complete`` recovery pairs are left
-        alone.
+        nothing revisits them. Sweeps both the default output folder and any
+        persisted custom output folder. Temps owned by a live process (another
+        instance in the same folder), temps written in the last few minutes, and
+        ``.complete`` recovery pairs are left alone.
         """
         try:
-            removed = sweep_orphaned_temp_files(resolve_out_dir(""))
+            dirs = [resolve_out_dir("")]
+            out_var = getattr(self, "_out_dir", None)
+            if out_var is not None:
+                custom_dir = out_var.get()
+                if isinstance(custom_dir, str) and custom_dir.strip():
+                    dirs.append(resolve_out_dir(custom_dir))
+            removed = sweep_orphaned_temp_files(*dirs)
         except Exception as exc:
             # Best-effort cleanup: it must never keep the app from starting.
             self._log_msg(f"Startup temp cleanup failed: {exc}\n", color=TEXT_DIM)
@@ -653,11 +659,11 @@ class DeepDreamGUI(
                 for p in (proc_ref, encode_proc_ref):
                     if p is not None:
                         try:
-                            p.wait(timeout=5.0)
+                            p.wait(timeout=1.5)
                         except subprocess.TimeoutExpired:
                             terminate_process(p, force=True)
                             try:
-                                p.wait(timeout=2.0)
+                                p.wait(timeout=1.0)
                             except subprocess.TimeoutExpired:
                                 pass
                 if reader_ref is not None:
@@ -681,7 +687,7 @@ class DeepDreamGUI(
 
             t = threading.Thread(target=_reap, daemon=True)
             t.start()
-            t.join(timeout=3.0)
+            t.join(timeout=5.5)
         self._save_settings()
         self._cleanup_preview_temps()
         for row in self._slider_registry:
@@ -2246,6 +2252,11 @@ class DeepDreamGUI(
         # thin strip.
         self._drop_zone.configure(image=preview_thumb, text="", width=0, height=0)
         self._drop_zone.image = preview_thumb
+        cur_mode = self._mode_var.get()
+        if ext in VIDEO_EXTENSIONS and cur_mode in ("Single Image", "Dream Zoom"):
+            self._on_mode_change("Dream Video")
+        elif ext not in VIDEO_EXTENSIONS and cur_mode == "Dream Video":
+            self._on_mode_change("Single Image")
         if self._mode_var.get() == "Dream Zoom":
             # Large preview doubles as the zoom-aiming surface: show the
             # input with the focus reticle so a click lands precisely.
@@ -3540,6 +3551,8 @@ class DeepDreamGUI(
 
     def _execute_job(self, job):
         self._out_dir.set(job.out_dir)
+        job.saved_frames_count = None
+        job.saved_frames_total = None
         # Clean up the previous job's preview temp before overwriting.
         if self._preview_tmp_path:
             for p in (self._preview_tmp_path, f"{self._preview_tmp_path}.tmp"):
@@ -3883,6 +3896,8 @@ class DeepDreamGUI(
         job.status = "Stopped"
         meta = read_video_frames_meta(self._frames_dir)
         tot = meta.get("total_frames") or getattr(job, "zoom_frames", None)
+        job.saved_frames_count = cnt
+        job.saved_frames_total = tot
         tot_txt = f"/{tot}" if tot else ""
         stop_status = f"Stopped ({cnt}{tot_txt} frames ready)"
         self._set_generation_status(stop_status, WARNING)
@@ -4377,7 +4392,14 @@ class DeepDreamGUI(
             if job.mode != "Single Image" or job.timelapse:
                 details += f" • {job.video_quality or 'Balanced'} (CRF {job.video_crf})"
             fdir = getattr(job, "frames_dir", None)
-            cnt = count_saved_video_frames(fdir) if (fdir and os.path.isdir(fdir)) else 0
+            cnt = 0
+            if job.status == "Stopped" and fdir:
+                cached_cnt = getattr(job, "saved_frames_count", None)
+                if cached_cnt is None:
+                    cnt = count_saved_video_frames(fdir) if os.path.isdir(fdir) else 0
+                    job.saved_frames_count = cnt
+                else:
+                    cnt = cached_cnt
 
             if (
                 job.mode in ("Dream Zoom", "Dream Video")
@@ -4408,8 +4430,11 @@ class DeepDreamGUI(
             has_stopped_frames = False
             if job.status == "Stopped" and cnt > 0:
                 has_stopped_frames = True
-                meta = read_video_frames_meta(fdir) if fdir else {}
-                tot = meta.get("total_frames") or getattr(job, "zoom_frames", None)
+                tot = getattr(job, "saved_frames_total", None)
+                if tot is None:
+                    meta = read_video_frames_meta(fdir) if fdir else {}
+                    tot = meta.get("total_frames") or getattr(job, "zoom_frames", None)
+                    job.saved_frames_total = tot
                 tot_txt = f"/{tot}" if tot else ""
                 status_text = f"⏹ Stopped ({cnt}{tot_txt})"
             else:

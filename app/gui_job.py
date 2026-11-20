@@ -88,6 +88,8 @@ class GenerationJob:
     timelapse_path: str | None = None
     cmd: list[str] = field(default_factory=list)
     frames_dir: str | None = None
+    saved_frames_count: int | None = None
+    saved_frames_total: int | None = None
     resume: bool = False
     seed: int | None = None
 

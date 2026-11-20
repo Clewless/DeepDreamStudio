@@ -353,7 +353,7 @@ def test_octaves_carry_detail_and_observers_run_in_order(
 
 def test_validation_precedes_start_observer() -> None:
     started: list[bool] = []
-    with pytest.raises(SystemExit, match="octave_scale must be >"):
+    with pytest.raises(ValueError, match="octave_scale must be >"):
         dream_engine.deepdream(
             None,
             "vgg16",

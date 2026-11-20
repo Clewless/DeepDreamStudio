@@ -134,7 +134,7 @@ def gradient_ascent(
 ) -> tuple[Tensor, float]:
     """Perform one detached, normalized ascent step without mutating the input."""
     if not targets and target_class is None:
-        raise SystemExit("Error: No layer targets or class target specified.")
+        raise ValueError("Error: No layer targets or class target specified.")
     sx = sy = 0
     if jitter:
         sx, sy = random.randint(-jitter, jitter), random.randint(-jitter, jitter)
@@ -258,7 +258,7 @@ def validate_input_size(
     h: int, w: int, model_key: str, what: str = "Input image", hint: str | None = None
 ) -> None:
     if model_key not in MODEL_REGISTRY:
-        raise SystemExit(f"Unknown model '{model_key}'. Valid models: {sorted(MODEL_REGISTRY)}")
+        raise ValueError(f"Unknown model '{model_key}'. Valid models: {sorted(MODEL_REGISTRY)}")
     need = MODEL_REGISTRY[model_key]["min_size"]
     if need and min(h, w) < need:
         msg = (
@@ -267,7 +267,7 @@ def validate_input_size(
         )
         if hint:
             msg += f" {hint}"
-        raise SystemExit(msg)
+        raise ValueError(msg)
 
 
 def deepdream(
@@ -292,21 +292,21 @@ def deepdream(
     A model is required for ascent; zero-iteration runs may supply None.
     """
     if not targets and target_class is None:
-        raise SystemExit("Error: No layer targets or class target specified.")
+        raise ValueError("Error: No layer targets or class target specified.")
     if not math.isfinite(octave_scale):
-        raise SystemExit(f"Error: octave_scale must be finite, got {octave_scale}")
+        raise ValueError(f"Error: octave_scale must be finite, got {octave_scale}")
     if octave_scale <= 1.0:
-        raise SystemExit(f"Error: octave_scale must be > 1.0, got {octave_scale}")
+        raise ValueError(f"Error: octave_scale must be > 1.0, got {octave_scale}")
     if num_octaves < 0:
-        raise SystemExit(f"Error: num_octaves must be >= 0, got {num_octaves}")
+        raise ValueError(f"Error: num_octaves must be >= 0, got {num_octaves}")
     if iterations < 0:
-        raise SystemExit(f"Error: iterations must be >= 0, got {iterations}")
+        raise ValueError(f"Error: iterations must be >= 0, got {iterations}")
     if not math.isfinite(lr):
-        raise SystemExit(f"Error: lr must be finite, got {lr}")
+        raise ValueError(f"Error: lr must be finite, got {lr}")
     if lr <= 0:
-        raise SystemExit(f"Error: lr must be > 0, got {lr}")
+        raise ValueError(f"Error: lr must be > 0, got {lr}")
     if jitter < 0:
-        raise SystemExit(f"Error: jitter must be >= 0, got {jitter}")
+        raise ValueError(f"Error: jitter must be >= 0, got {jitter}")
     validate_input_size(img.shape[2], img.shape[3], model_key)
     if iterations > 0:
         _validate_guide_features(guide_features, targets)
