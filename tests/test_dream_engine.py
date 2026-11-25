@@ -1,5 +1,6 @@
 """Numerical regression checks using a deterministic, download-free model."""
 
+import math
 import random
 from collections.abc import Collection, Iterator
 from pathlib import Path
@@ -493,3 +494,196 @@ def test_observer_failure_stops_before_another_ascent_step() -> None:
             callbacks=dream_engine.DreamCallbacks(iteration=fail),
         )
     assert steps == [1]
+
+
+def test_tile_coords_coverage() -> None:
+    # Single tile when dimension fits
+    assert dream_engine.tile_coords(48, 48, overlap=16) == [0]
+    assert dream_engine.tile_coords(30, 48, overlap=16) == [0]
+
+    # Multiple tiles with overlap
+    coords = dream_engine.tile_coords(100, 48, overlap=16)
+    assert coords == [0, 32, 52]
+
+    # Verify complete coverage: every index in [0, length-1] is covered
+    length = 100
+    tile_size = 48
+    covered = [False] * length
+    for c in coords:
+        for i in range(c, c + tile_size):
+            covered[i] = True
+    assert all(covered)
+
+
+def test_cosine_taper_1d_symmetry_and_bounds() -> None:
+    length = 48
+    ramp = 16
+    w = dream_engine._cosine_taper_1d(
+        length, ramp, dtype=torch.float64, device="cpu", min_weight=0.05
+    )
+    assert w.shape == (length,)
+    assert w.dtype == torch.float64
+    assert float(w.min()) >= 0.05
+    assert float(w.max()) <= 1.0000001
+    # Check symmetry
+    torch.testing.assert_close(w, torch.flip(w, dims=(0,)))
+    # Flat top in center
+    assert float(w[ramp]) == pytest.approx(1.0)
+    assert float(w[length - ramp - 1]) == pytest.approx(1.0)
+
+    # Edge cases: ramp <= 0 gives all ones
+    w_flat = dream_engine._cosine_taper_1d(length, 0)
+    torch.testing.assert_close(w_flat, torch.ones(length))
+
+
+def test_make_tile_window_dimensions_and_taper_flags() -> None:
+    th, tw = 40, 50
+    w_both = dream_engine.make_tile_window(th, tw, overlap=10, taper_y=True, taper_x=True)
+    assert w_both.shape == (1, 1, th, tw)
+
+    # When taper_y is False, columns are constant along y
+    w_notaper_y = dream_engine.make_tile_window(th, tw, overlap=10, taper_y=False, taper_x=True)
+    torch.testing.assert_close(w_notaper_y[0, 0, 0, :], w_notaper_y[0, 0, -1, :])
+
+    # When taper_x is False, rows are constant along x
+    w_notaper_x = dream_engine.make_tile_window(th, tw, overlap=10, taper_y=True, taper_x=False)
+    torch.testing.assert_close(w_notaper_x[0, 0, :, 0], w_notaper_x[0, 0, :, -1])
+
+
+def test_tiled_gradient_ascent_validation() -> None:
+    model = NumericalModel()
+    img = numerical_input()
+
+    with pytest.raises(ValueError, match="tile_size must be > 0"):
+        dream_engine.tiled_gradient_ascent(
+            model, "vgg16", img, ["features.0"], lr=0.01, jitter=0, tile_size=0
+        )
+
+    with pytest.raises(ValueError, match="overlap must be >= 0"):
+        dream_engine.tiled_gradient_ascent(
+            model, "vgg16", img, ["features.0"], lr=0.01, jitter=0, tile_size=48, overlap=-1
+        )
+
+    with pytest.raises(ValueError, match=r"overlap .* must be less than tile_size"):
+        dream_engine.tiled_gradient_ascent(
+            model, "vgg16", img, ["features.0"], lr=0.01, jitter=0, tile_size=48, overlap=48
+        )
+
+    # tile_size smaller than model's min_size (vgg16 needs 32)
+    with pytest.raises(ValueError, match="Tile size is too small"):
+        dream_engine.tiled_gradient_ascent(
+            model, "vgg16", img, ["features.0"], lr=0.01, jitter=0, tile_size=20, overlap=5
+        )
+
+
+def test_tiled_gradient_ascent_matches_single_pass_when_small() -> None:
+    model = NumericalModel()
+    img = numerical_input()
+
+    # When img fits within tile_size, tiled_gradient_ascent delegates directly
+    out_single, loss_single = dream_engine.gradient_ascent(
+        model, "vgg16", img, ["features.0"], lr=0.02, jitter=0
+    )
+    out_tiled, loss_tiled = dream_engine.tiled_gradient_ascent(
+        model, "vgg16", img, ["features.0"], lr=0.02, jitter=0, tile_size=100, overlap=16
+    )
+
+    torch.testing.assert_close(out_single, out_tiled)
+    assert loss_single == pytest.approx(loss_tiled)
+
+
+def test_tiled_gradient_ascent_execution_and_boundedness() -> None:
+    model = NumericalModel()
+    large_img = torch.linspace(-0.5, 0.7, 3 * 80 * 100, dtype=torch.float64).reshape(1, 3, 80, 100)
+
+    out, loss = dream_engine.tiled_gradient_ascent(
+        model, "vgg16", large_img, ["features.0"], lr=0.02, jitter=4, tile_size=48, overlap=16
+    )
+
+    assert out.shape == (1, 3, 80, 100)
+    assert bool(torch.isfinite(out).all())
+    assert math.isfinite(loss)
+    assert loss > 0.0
+
+
+def test_tiled_gradient_ascent_loss_stays_on_full_image_scale() -> None:
+    model = NumericalModel()
+    img = torch.linspace(-0.5, 0.7, 3 * 80 * 100, dtype=torch.float64).reshape(1, 3, 80, 100)
+
+    _, full_loss = dream_engine.gradient_ascent(
+        model, "vgg16", img, ["features.0"], lr=0.02, jitter=0
+    )
+    _, tiled_loss = dream_engine.tiled_gradient_ascent(
+        model, "vgg16", img, ["features.0"], lr=0.02, jitter=0, tile_size=48, overlap=16
+    )
+
+    # Tiles overlap; the reported loss must not scale with the tile count.
+    assert tiled_loss == pytest.approx(full_loss, rel=0.25)
+
+
+def test_deepdream_with_tiling_emits_note() -> None:
+    model = NumericalModel()
+    large_img = torch.linspace(-0.5, 0.7, 3 * 80 * 100, dtype=torch.float64).reshape(1, 3, 80, 100)
+    notes: list[str] = []
+
+    out = dream_engine.deepdream(
+        model,
+        "vgg16",
+        large_img,
+        ["features.0"],
+        iterations=1,
+        lr=0.02,
+        octave_scale=1.4,
+        num_octaves=2,
+        jitter=0,
+        device="cpu",
+        tile_size=48,
+        overlap=16,
+        callbacks=dream_engine.DreamCallbacks(note=notes.append),
+    )
+
+    assert out.shape == (1, 3, 80, 100)
+    assert bool(torch.isfinite(out).all())
+    assert any("tiling enabled" in n for n in notes)
+
+
+def test_resize_mps_falls_back_to_cpu_on_not_implemented(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_interpolate = dream_engine.F.interpolate
+    cpu_tensor = torch.linspace(-0.5, 0.7, 3 * 16 * 20).reshape(1, 3, 16, 20)
+    expected = real_interpolate(
+        cpu_tensor, size=[24, 30], mode="bilinear", align_corners=False, antialias=True
+    )
+
+    class FakeMPSTensor:
+        device = torch.device("mps")
+
+        def cpu(self) -> torch.Tensor:
+            return cpu_tensor
+
+    class ReturnedTensor:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self.inner = inner
+            self.moved_to: torch.device | None = None
+
+        def to(self, device: torch.device) -> torch.Tensor:
+            self.moved_to = device
+            return self.inner
+
+    calls = {"mps": 0, "cpu": 0}
+    moved: list[ReturnedTensor] = []
+
+    def fake_interpolate(tensor, *args, **kwargs):
+        if isinstance(tensor, FakeMPSTensor):
+            calls["mps"] += 1
+            raise NotImplementedError("aten::_upsample_bilinear2d_aa.out not implemented on MPS")
+        calls["cpu"] += 1
+        wrapped = ReturnedTensor(real_interpolate(tensor, *args, **kwargs))
+        moved.append(wrapped)
+        return wrapped
+
+    monkeypatch.setattr(dream_engine.F, "interpolate", fake_interpolate)
+    result = dream_engine.resize(FakeMPSTensor(), [24, 30])  # type: ignore[arg-type]
+
+    assert calls == {"mps": 1, "cpu": 1}
+    assert moved[0].moved_to == torch.device("mps")
+    assert torch.allclose(result, expected)

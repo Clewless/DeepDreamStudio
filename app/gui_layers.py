@@ -178,7 +178,7 @@ class LayerPanelMixin:
             variable=self._layer_var,
             values=layer_display_list(_init_model_key),
             command=self._on_single_layer_select,
-            font=ModernFont(family="Segoe UI", size=12),
+            font=ModernFont(family="Segoe UI", size=10),
         )
         self._layer_menu.grid(row=0, column=0, sticky="ew")
         Tooltip(

@@ -1169,6 +1169,28 @@ class TestGenerationQueue(unittest.TestCase):
         self.assertIn("my_dream", cmd)
         self.assertIn("--preview-file", cmd)
 
+    def test_generation_job_build_cmd_with_tile_size(self):
+        job = GenerationJob(
+            id=1,
+            image_path="sample.jpg",
+            model_key="googlenet",
+            layer_spec="inception4c",
+            iterations=25,
+            octaves=4,
+            octave_scale=1.4,
+            lr=0.03,
+            size=512,
+            jitter=32,
+            out_dir="out",
+            tile_size=768,
+            tile_overlap=96,
+        )
+        cmd = job.build_cmd()
+        self.assertIn("--tile-size", cmd)
+        self.assertIn("768", cmd)
+        self.assertIn("--tile-overlap", cmd)
+        self.assertIn("96", cmd)
+
     def test_generation_job_build_cmd_with_seed(self):
         job = GenerationJob(
             id=1,
@@ -4193,6 +4215,69 @@ class TestGuiRegressionFixes(unittest.TestCase):
                 self.assertEqual(app._output_path, other_png)
                 app._encode_proc = None
                 app._video_save_in_progress = False
+        finally:
+            app.destroy()
+
+    def test_corrupted_numeric_settings_fall_back_to_safe_defaults(self):
+        bad_settings = {
+            "model_key": "inceptionv3",
+            "iterations": "not-an-int",
+            "octaves": -3,
+            "octave_scale": 0.5,
+            "lr": -0.1,
+            "size": -100,
+            "jitter": True,
+            "tile_size": 64,
+            "tile_overlap": 64,
+            "zoom_frames": 0,
+            "zoom_scale": 0.5,
+            "zoom_fps": -10,
+            "video_blend": float("nan"),
+        }
+        with (
+            mock.patch.object(gui, "load_settings", return_value=bad_settings),
+            mock.patch.object(gui, "save_settings", return_value=True),
+        ):
+            app = self._make_app()
+            try:
+                defs = gui.MODEL_META["inceptionv3"]["defaults"]
+                self.assertEqual(app._iterations.get(), defs["iterations"])
+                self.assertEqual(app._octaves.get(), defs["octaves"])
+                self.assertAlmostEqual(app._octave_scale.get(), defs["octave_scale"])
+                self.assertAlmostEqual(app._lr.get(), defs["lr"])
+                self.assertEqual(app._size.get(), defs["size"])
+                self.assertEqual(app._jitter.get(), defs["jitter"])
+                self.assertEqual(app._tile_size.get(), 0)
+                self.assertEqual(app._tile_overlap.get(), 64)
+                self.assertEqual(app._zoom_frames.get(), 60)
+                self.assertAlmostEqual(app._zoom_scale.get(), 1.03)
+                self.assertEqual(app._zoom_fps.get(), 30)
+                self.assertAlmostEqual(app._video_blend.get(), 0.5)
+            finally:
+                app.destroy()
+
+    def test_tile_size_slider_step_and_preflight_validation(self):
+        from PIL import Image
+
+        app = self._make_app()
+        try:
+            tile_rows = [r for r in app._slider_registry if r.var is app._tile_size]
+            self.assertEqual(len(tile_rows), 1)
+            app._tile_size.set(0)
+            tile_rows[0].nudge(1)
+            self.assertEqual(app._tile_size.get(), 128)
+
+            with tempfile.TemporaryDirectory() as td:
+                img_path = os.path.join(td, "photo.png")
+                Image.new("RGB", (64, 64), color=(100, 120, 140)).save(img_path)
+                app._image_path.set(img_path)
+                app._out_dir.set(td)
+                app._tile_size.set(64)
+                app._tile_overlap.set(64)
+                with mock.patch.object(gui.messagebox, "showwarning") as mock_warn:
+                    self.assertIsNone(app._create_job_from_inputs())
+                mock_warn.assert_called_once()
+                self.assertIn("Overlap", mock_warn.call_args.args[0])
         finally:
             app.destroy()
 

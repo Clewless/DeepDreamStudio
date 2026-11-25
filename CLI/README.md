@@ -49,6 +49,8 @@ Model weights download from PyTorch on first use.
 | `--lr` | Model-specific | Gradient-ascent step size. Defaults: GoogLeNet 0.03, InceptionV3 0.025, VGG 0.018. |
 | `--size` | `512` | Maximum image dimension; `0` keeps native resolution. |
 | `--jitter` | `32` | Random pixel shift per step, which reduces grid artifacts. |
+| `--tile-size` | `0` | Tiled gradient-ascent window size in pixels (`0` disables tiling); bounds peak memory on high-resolution images. |
+| `--tile-overlap` | `64` | Overlap in pixels between adjacent tiles when `--tile-size > 0`; must be less than `--tile-size`. |
 | `--timelapse` | Off | Save an iteration timelapse as MP4. |
 | `--timelapse-fps` | `30` | Timelapse frame rate. |
 | `--zoom` | Off | Generate a recursive zoom animation. |
@@ -155,5 +157,5 @@ Combining layers mixes their objectives. Experimental. GoogLeNet accepts both `i
 - The first run downloads the selected weights into PyTorch's cache: about 50 MB for GoogLeNet, 104 MB for InceptionV3, 528 MB for VGG16, and 548 MB for VGG19.
 - `ModuleNotFoundError: torch` usually means the system Python was used instead of `.venv`. Run `.venv/bin/python -m app.deepdream` (or the Windows equivalent) instead of `python`.
 - If a zoom or video run is interrupted, keep its frame directory and use `--resume` (or **Resume** in the GUI) to continue. Resuming stops with an error if the saved frames were made with different settings (resolution, model, layers, zoom or blend parameters), rather than producing an inconsistent sequence.
-- An out-of-memory failure reports the resolution that failed and a smaller `--size` to try. It does not retry automatically, since that would silently change the output size and filename.
+- An out-of-memory failure reports the resolution that failed and suggests a smaller `--size` or enabling tiled ascent (`--tile-size 512`). It does not retry automatically, since that would silently change the output size and filename.
 - Video preview decoding happens on a background thread, so scrubbing and playback stay responsive on long clips. If a frame is slow to decode, the previous frame stays on screen until the new one is ready.

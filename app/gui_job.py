@@ -92,6 +92,8 @@ class GenerationJob:
     saved_frames_total: int | None = None
     resume: bool = False
     seed: int | None = None
+    tile_size: int = 0
+    tile_overlap: int = 64
 
     def build_cmd(self, preview_tmp_path: str | None = None) -> list[str]:
         """Construct the CLI command arguments to execute this job."""
@@ -122,6 +124,8 @@ class GenerationJob:
             "--out",
             self.out_dir,
         ]
+        if self.tile_size > 0:
+            cmd += ["--tile-size", str(self.tile_size), "--tile-overlap", str(self.tile_overlap)]
         if preview_tmp_path:
             cmd += ["--preview-file", preview_tmp_path]
 

@@ -337,7 +337,11 @@ _RESUME_FLOAT_KEYS = (
     "octave_scale",
 )
 _RESUME_OPTIONAL_KEYS = ("target_class", "guide", "seed")
-_RESUME_OPTIONAL_DEFAULTS: dict[str, Any] = {"octaves": 1}
+_RESUME_OPTIONAL_DEFAULTS: dict[str, Any] = {
+    "octaves": 1,
+    "tile_size": 0,
+    "tile_overlap": 64,
+}
 
 
 def _norm_resume_value(key: str, val: Any) -> Any:
@@ -354,7 +358,16 @@ def _norm_resume_value(key: str, val: Any) -> Any:
             return float(val)
         except (TypeError, ValueError):
             return val
-    if key in ("width", "height", "iterations", "jitter", "seed", "octaves"):
+    if key in (
+        "width",
+        "height",
+        "iterations",
+        "jitter",
+        "seed",
+        "octaves",
+        "tile_size",
+        "tile_overlap",
+    ):
         try:
             return int(val)
         except (TypeError, ValueError):
@@ -367,7 +380,12 @@ def resume_mismatches(saved: dict[str, Any], expected: dict[str, Any]) -> list[s
     Keys missing from either side are not compared. Returns human-readable
     differences; an empty list means the run can safely resume."""
     problems: list[str] = []
+    saved_tile_size = _norm_resume_value("tile_size", saved.get("tile_size", 0))
+    expected_tile_size = _norm_resume_value("tile_size", expected.get("tile_size", 0))
+    tiling_disabled_both = saved_tile_size == 0 and expected_tile_size == 0
     for key, want in expected.items():
+        if key == "tile_overlap" and tiling_disabled_both:
+            continue
         if key in saved:
             have = saved[key]
         elif key in _RESUME_OPTIONAL_KEYS and "model" in saved:

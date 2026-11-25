@@ -8,6 +8,7 @@ Usage (from the repository root):
     .venv\\Scripts\\python.exe -m app.gui
 """
 
+import math
 import os
 import queue
 import subprocess
@@ -106,6 +107,7 @@ from .model_data import (
     MODEL_BY_LABEL,
     MODEL_KEYS,
     MODEL_META,
+    MODEL_MIN_SIZE,
     PID_TEMP_RE,
     VIDEO_EXTENSIONS,
     filename_stem_error,
@@ -371,17 +373,80 @@ class DeepDreamGUI(
             layer_display = MODEL_META[saved_model_key]["recommended"]
         self._layer_var = tk.StringVar(value=layer_display)
 
-        def _setting_or(key, default):
-            val = self._settings.get(key)
-            return val if val is not None else default
+        def _int_setting(
+            key: str, default: int, *, min_val: int | None = None, max_val: int | None = None
+        ) -> int:
+            raw = self._settings.get(key)
+            if raw is None or isinstance(raw, bool):
+                return int(default)
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                return int(default)
+            if min_val is not None and val < min_val:
+                return int(default)
+            if max_val is not None and val > max_val:
+                return int(default)
+            return val
 
-        # Restore parameters: saved value, or model default.
-        self._iterations = tk.IntVar(value=_setting_or("iterations", _defs["iterations"]))
-        self._octaves = tk.IntVar(value=_setting_or("octaves", _defs["octaves"]))
-        self._octave_scale = tk.DoubleVar(value=_setting_or("octave_scale", _defs["octave_scale"]))
-        self._lr = tk.DoubleVar(value=_setting_or("lr", _defs["lr"]))
-        self._size = tk.IntVar(value=_setting_or("size", _defs["size"]))
-        self._jitter = tk.IntVar(value=_setting_or("jitter", _defs["jitter"]))
+        def _float_setting(
+            key: str,
+            default: float,
+            *,
+            min_val: float | None = None,
+            max_val: float | None = None,
+            strict_min: bool = False,
+        ) -> float:
+            raw = self._settings.get(key)
+            if raw is None or isinstance(raw, bool):
+                return float(default)
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return float(default)
+            if not math.isfinite(val):
+                return float(default)
+            if min_val is not None and (val <= min_val if strict_min else val < min_val):
+                return float(default)
+            if max_val is not None and val > max_val:
+                return float(default)
+            return val
+
+        # Restore parameters: saved value (validated), or model default.
+        self._iterations = tk.IntVar(
+            value=_int_setting("iterations", int(_defs["iterations"]), min_val=1, max_val=250)
+        )
+        self._octaves = tk.IntVar(
+            value=_int_setting("octaves", int(_defs["octaves"]), min_val=0, max_val=25)
+        )
+        self._octave_scale = tk.DoubleVar(
+            value=_float_setting(
+                "octave_scale",
+                float(_defs["octave_scale"]),
+                min_val=1.0,
+                max_val=5.0,
+                strict_min=True,
+            )
+        )
+        self._lr = tk.DoubleVar(
+            value=_float_setting(
+                "lr", float(_defs["lr"]), min_val=0.0, max_val=10.0, strict_min=True
+            )
+        )
+        self._size = tk.IntVar(value=_int_setting("size", int(_defs["size"]), min_val=0))
+        self._jitter = tk.IntVar(
+            value=_int_setting("jitter", int(_defs["jitter"]), min_val=0, max_val=512)
+        )
+        restored_tile_size = _int_setting("tile_size", 0, min_val=0, max_val=8192)
+        restored_tile_overlap = _int_setting("tile_overlap", 64, min_val=0, max_val=4096)
+        min_tile_for_model = MODEL_MIN_SIZE.get(saved_model_key, 32)
+        if restored_tile_size > 0 and (
+            restored_tile_size < min_tile_for_model or restored_tile_overlap >= restored_tile_size
+        ):
+            restored_tile_size = 0
+            restored_tile_overlap = 64
+        self._tile_size = tk.IntVar(value=restored_tile_size)
+        self._tile_overlap = tk.IntVar(value=restored_tile_overlap)
         self._save_frames = tk.BooleanVar(value=bool(self._settings.get("save_frames", False)))
         self._no_cuda = tk.BooleanVar(value=bool(self._settings.get("no_cuda", False)))
         self._custom_name = tk.StringVar()
@@ -449,13 +514,21 @@ class DeepDreamGUI(
 
         # Video & animation options
         self._timelapse = tk.BooleanVar(value=bool(self._settings.get("timelapse", False)))
-        self._zoom_frames = tk.IntVar(value=_setting_or("zoom_frames", 60))
-        self._zoom_scale = tk.DoubleVar(value=_setting_or("zoom_scale", 1.03))
-        self._zoom_rot = tk.DoubleVar(value=_setting_or("zoom_rot", 0.0))
-        self._zoom_fps = tk.IntVar(value=_setting_or("zoom_fps", 30))
-        self._zoom_cx = tk.DoubleVar(value=_setting_or("zoom_cx", 0.5))
-        self._zoom_cy = tk.DoubleVar(value=_setting_or("zoom_cy", 0.5))
-        self._video_blend = tk.DoubleVar(value=_setting_or("video_blend", 0.5))
+        self._zoom_frames = tk.IntVar(
+            value=_int_setting("zoom_frames", 60, min_val=1, max_val=10000)
+        )
+        self._zoom_scale = tk.DoubleVar(
+            value=_float_setting("zoom_scale", 1.03, min_val=1.0, max_val=2.0)
+        )
+        self._zoom_rot = tk.DoubleVar(
+            value=_float_setting("zoom_rot", 0.0, min_val=-180.0, max_val=180.0)
+        )
+        self._zoom_fps = tk.IntVar(value=_int_setting("zoom_fps", 30, min_val=1, max_val=240))
+        self._zoom_cx = tk.DoubleVar(value=_float_setting("zoom_cx", 0.5, min_val=0.0, max_val=1.0))
+        self._zoom_cy = tk.DoubleVar(value=_float_setting("zoom_cy", 0.5, min_val=0.0, max_val=1.0))
+        self._video_blend = tk.DoubleVar(
+            value=_float_setting("video_blend", 0.5, min_val=0.0, max_val=1.0)
+        )
         self._init_video_export_state()
         # Restore video quality settings.
         saved_vq = self._settings.get("video_quality", "Balanced")
@@ -711,6 +784,8 @@ class DeepDreamGUI(
             settings["lr"] = self._lr.get()
             settings["size"] = self._size.get()
             settings["jitter"] = self._jitter.get()
+            settings["tile_size"] = self._tile_size.get()
+            settings["tile_overlap"] = self._tile_overlap.get()
             settings["out_dir"] = self._out_dir.get()
             settings["mode"] = self._mode_var.get()
             settings["single_image_iters"] = (
@@ -781,7 +856,7 @@ class DeepDreamGUI(
     # UI construction
 
     def _build_ui(self):
-        self.grid_columnconfigure(0, weight=0, minsize=340)
+        self.grid_columnconfigure(0, weight=0, minsize=360)
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
@@ -793,7 +868,7 @@ class DeepDreamGUI(
     def _build_sidebar(self):
         sb_outer = ModernScrollableFrame(
             self,
-            width=340,
+            width=360,
             fg_color=BG_PANEL,
         )
         sb_outer.grid(row=0, column=0, sticky="nsew")
@@ -1113,6 +1188,19 @@ class DeepDreamGUI(
             curve=1.0,
             step=1,
         )
+        self._slider(
+            params,
+            6,
+            "Tile Size (px)",
+            self._tile_size,
+            0,
+            2048,
+            True,
+            tip="Tiled gradient ascent for ultra-high-res images (0 = disabled; 128-2048px). "
+            "Splits large octaves into overlapping tiles to prevent out-of-memory errors on 4K+ images.",
+            curve=1.8,
+            step=128,
+        )
 
     def _build_sidebar_dynamic_parameters(self, sb):
         # Dynamic Mode Parameters
@@ -1400,6 +1488,8 @@ class DeepDreamGUI(
                 self._jitter.set(defaults["jitter"])
             if "size" in defaults:
                 self._size.set(defaults["size"])
+            self._tile_size.set(0)
+            self._tile_overlap.set(64)
             self._layer_mode_var.set("Single Layer")
             self._custom_layers_var.set("")
             self._update_layer_ui()
@@ -2039,6 +2129,10 @@ class DeepDreamGUI(
             self._jitter.set(p["jitter"])
         if "size" in p:
             self._size.set(p["size"])
+        if "tile_size" in p:
+            self._tile_size.set(p["tile_size"])
+        if "tile_overlap" in p:
+            self._tile_overlap.set(p["tile_overlap"])
         self._refresh_slider_labels()
         if "desc" in p:
             self._log_msg(f"Preset [{name}]: {p['desc']}\n", color=ACCENT)
@@ -3271,6 +3365,24 @@ class DeepDreamGUI(
             if saved_octaves is not None and saved_octaves >= 0:
                 octaves = saved_octaves
 
+        tile_size = self._tile_size.get()
+        tile_overlap = self._tile_overlap.get()
+        if tile_size > 0:
+            model_min = MODEL_MIN_SIZE.get(model_key, 32)
+            if tile_size < model_min:
+                messagebox.showwarning(
+                    "Invalid Tile Size",
+                    f"Tile Size ({tile_size}px) must be at least {model_min}px for {model_key} "
+                    f"(or 0 to disable tiling).",
+                )
+                return None
+            if tile_overlap < 0 or tile_overlap >= tile_size:
+                messagebox.showwarning(
+                    "Invalid Tile Overlap",
+                    f"Tile overlap ({tile_overlap}px) must be between 0 and Tile Size ({tile_size}px).",
+                )
+                return None
+
         self._job_counter += 1
         job_id = self._job_counter
 
@@ -3342,6 +3454,8 @@ class DeepDreamGUI(
             status="Pending",
             frames_dir=frames_dir,
             seed=getattr(self, "_seed", None),
+            tile_size=self._tile_size.get(),
+            tile_overlap=self._tile_overlap.get(),
         )
         return job
 

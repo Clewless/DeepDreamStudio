@@ -29,6 +29,8 @@ DEFAULTS: dict[str, Any] = {
     "lr": None,
     "size": None,
     "jitter": None,
+    "tile_size": 0,
+    "tile_overlap": 64,
     "out_dir": "",
     "mode": "Single Image",
     "single_image_iters": None,

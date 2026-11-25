@@ -1001,6 +1001,53 @@ class TestDeepDream(unittest.TestCase):
                 device=self.device,
             )
 
+        with self.assertRaises(SystemExit):
+            deepdream.deepdream(
+                self.model,
+                "googlenet",
+                tensor,
+                targets=["inception3a"],
+                iterations=1,
+                lr=1.0,
+                octave_scale=1.4,
+                num_octaves=2,
+                jitter=8,
+                device=self.device,
+                tile_size=-1,
+            )
+
+        with self.assertRaises(SystemExit):
+            deepdream.deepdream(
+                self.model,
+                "googlenet",
+                tensor,
+                targets=["inception3a"],
+                iterations=1,
+                lr=1.0,
+                octave_scale=1.4,
+                num_octaves=2,
+                jitter=8,
+                device=self.device,
+                tile_size=512,
+                overlap=-1,
+            )
+
+        with self.assertRaises(SystemExit):
+            deepdream.deepdream(
+                self.model,
+                "googlenet",
+                tensor,
+                targets=["inception3a"],
+                iterations=1,
+                lr=1.0,
+                octave_scale=1.4,
+                num_octaves=2,
+                jitter=8,
+                device=self.device,
+                tile_size=512,
+                overlap=512,
+            )
+
     def test_main_rejects_bad_flags(self):
         img = self.sample_img_path
         for extra, needle in [
@@ -1012,6 +1059,10 @@ class TestDeepDream(unittest.TestCase):
             (["--iterations", "-1"], "iterations"),
             (["--octave-scale", "nan"], "octave-scale"),
             (["--octave-scale", "inf"], "octave-scale"),
+            (["--tile-size", "-1"], "tile-size"),
+            (["--tile-overlap", "-1"], "tile-overlap"),
+            (["--tile-size", "10"], "tile-size"),
+            (["--tile-size", "512", "--tile-overlap", "512"], "tile-overlap"),
             (["--name", "bad/name"], "name"),
         ]:
             result = run_cli([img, *extra])
@@ -2544,6 +2595,27 @@ class TestResumeCompatibility(unittest.TestCase):
         )
         self.assertEqual(len(deepdream.resume_mismatches({"octaves": 1}, {"octaves": 3})), 1)
 
+    def test_resume_mismatches_handles_tiling_defaults_and_disabled_overlap(self):
+        # Pre-tiling meta.json files omit tile_size/tile_overlap; resuming without
+        # tiling must succeed, while enabling tiling must be flagged.
+        old_meta = {"model": "googlenet"}
+        self.assertEqual(
+            deepdream.resume_mismatches(old_meta, {"tile_size": 0, "tile_overlap": 64}), []
+        )
+        self.assertEqual(
+            deepdream.resume_mismatches(old_meta, {"tile_size": 0, "tile_overlap": 32}), []
+        )
+        problems = deepdream.resume_mismatches(old_meta, {"tile_size": 512, "tile_overlap": 64})
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("tile_size:"))
+        # When tiling is active, overlap changes must be caught.
+        overlap_problems = deepdream.resume_mismatches(
+            {"model": "googlenet", "tile_size": 512, "tile_overlap": 64},
+            {"tile_size": 512, "tile_overlap": 32},
+        )
+        self.assertEqual(len(overlap_problems), 1)
+        self.assertTrue(overlap_problems[0].startswith("tile_overlap:"))
+
     def test_zoom_resume_with_same_settings_continues(self):
         self._zoom(2)
         f1 = os.path.join(self.frames_dir, "frame_000001.png")
@@ -2720,9 +2792,13 @@ class TestOutOfMemoryHandling(unittest.TestCase):
         msg = deepdream._oom_message("cuda", "vgg16", 1600)
         self.assertIn("CUDA ran out of memory", msg)
         self.assertIn("--size 1184", msg)
+        self.assertIn("--tile-size 512", msg)
         self.assertIn("--cpu", msg)
+        tiled = deepdream._oom_message("cuda", "vgg16", 1600, tile_size=512)
+        self.assertIn("--tile-size 256", tiled)
         generic = deepdream._oom_message("cuda", "vgg16", None)
         self.assertIn("--size", generic)
+        self.assertIn("--tile-size 512", generic)
 
     def test_min_torch_version_matches_requirements(self):
         # The runtime check and the installer's floor must not drift apart.
@@ -2932,7 +3008,15 @@ class TestPhaseOneImprovements(unittest.TestCase):
         calls: list[tuple[int, int]] = []
 
         def fake_step(
-            _model, _key, cur_img, _targets, _lr, _jitter, guide_features=None, target_class=None
+            _model,
+            _key,
+            cur_img,
+            _targets,
+            _lr,
+            _jitter,
+            guide_features=None,
+            target_class=None,
+            **_kwargs,
         ):
             calls.append((cur_img.shape[2], cur_img.shape[3]))
             return cur_img, 1.0

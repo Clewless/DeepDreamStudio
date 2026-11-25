@@ -792,6 +792,9 @@ def gradient_ascent(
     jitter: int,
     guide_features: GuideFeatures | None = None,
     target_class: int | None = None,
+    *,
+    tile_size: int = 0,
+    overlap: int = 64,
 ) -> tuple[torch.Tensor, float]:
     """Compatibility adapter around the numerical engine's ascent step."""
     try:
@@ -804,6 +807,8 @@ def gradient_ascent(
             jitter,
             guide_features=guide_features,
             target_class=target_class,
+            tile_size=tile_size,
+            overlap=overlap,
             layer_capture=run_to_layers,
             full_capture=forward_with_activations,
         )
@@ -829,6 +834,9 @@ def deepdream(
     target_class: int | None = None,
     preview_file: str | os.PathLike[str] | None = None,
     clear_frames: bool = False,
+    *,
+    tile_size: int = 0,
+    overlap: int = 64,
 ) -> torch.Tensor:
     """Attach CLI logging, structured progress, and media output to the engine."""
 
@@ -876,6 +884,8 @@ def deepdream(
             jitter,
             guide_features=guide_features,
             target_class=target_class,
+            tile_size=tile_size,
+            overlap=overlap,
         )
 
     try:
@@ -892,6 +902,8 @@ def deepdream(
             device,
             guide_features=guide_features,
             target_class=target_class,
+            tile_size=tile_size,
+            overlap=overlap,
             callbacks=DreamCallbacks(
                 start=start, note=note, octave=octave, iteration=iteration, octave_end=octave_end
             ),
@@ -964,6 +976,8 @@ class VideoExportConfig:
     clear_frames: bool = False
     octaves: int = 1
     octave_scale: float = 1.4
+    tile_size: int = 0
+    tile_overlap: int = 64
 
 
 def _effective_video_octaves(
@@ -1000,6 +1014,9 @@ def _dream_video_frame(
     guide_features: GuideFeatures | None = None,
     target_class: int | None = None,
     note: Callable[[str], None] | None = None,
+    *,
+    tile_size: int = 0,
+    overlap: int = 64,
 ) -> tuple[torch.Tensor, float]:
     """Run single-scale or multi-octave gradient ascent for one video/zoom frame."""
     loss = 0.0
@@ -1016,6 +1033,8 @@ def _dream_video_frame(
                 jitter,
                 guide_features=guide_features,
                 target_class=target_class,
+                tile_size=tile_size,
+                overlap=overlap,
             )
         return img, loss
 
@@ -1035,6 +1054,8 @@ def _dream_video_frame(
             jitter,
             guide_features=guide_features,
             target_class=target_class,
+            tile_size=tile_size,
+            overlap=overlap,
         )
 
     img = dream_engine.deepdream(
@@ -1050,6 +1071,8 @@ def _dream_video_frame(
         device,
         guide_features=guide_features,
         target_class=target_class,
+        tile_size=tile_size,
+        overlap=overlap,
         callbacks=DreamCallbacks(iteration=_capture_iter, note=note),
         step=_step,
     )
@@ -1090,6 +1113,8 @@ def dream_zoom_animation(
     clear_frames=False,
     octaves: int | None = None,
     octave_scale: float | None = None,
+    tile_size: int = 0,
+    overlap: int = 64,
 ):
     if config is not None:
         fps = config.fps
@@ -1112,6 +1137,8 @@ def dream_zoom_animation(
             octaves = getattr(config, "octaves", 1)
         if octave_scale is None:
             octave_scale = getattr(config, "octave_scale", 1.4)
+        tile_size = getattr(config, "tile_size", tile_size)
+        overlap = getattr(config, "tile_overlap", overlap)
     if octaves is None:
         octaves = 1
     if octave_scale is None:
@@ -1187,6 +1214,8 @@ def dream_zoom_animation(
                 "seed": seed,
                 "octaves": octaves,
                 "octave_scale": octave_scale,
+                "tile_size": tile_size,
+                "tile_overlap": overlap,
             }
             _check_resume_compatible(
                 frames_dir,
@@ -1204,6 +1233,8 @@ def dream_zoom_animation(
         zoom_meta_extra: dict[str, Any] = {}
         zoom_meta_extra["octaves"] = octaves
         zoom_meta_extra["octave_scale"] = octave_scale
+        zoom_meta_extra["tile_size"] = tile_size
+        zoom_meta_extra["tile_overlap"] = overlap
         write_video_frames_meta(
             frames_dir,
             fps=fps,
@@ -1299,6 +1330,8 @@ def dream_zoom_animation(
                     guide_features=guide_features,
                     target_class=target_class,
                     note=octave_note,
+                    tile_size=tile_size,
+                    overlap=overlap,
                 )
                 frame_np = tensor_to_np(img)
                 if writer is not None:
@@ -1371,6 +1404,8 @@ def dream_video_file(
     clear_frames=False,
     octaves: int | None = None,
     octave_scale: float | None = None,
+    tile_size: int = 0,
+    overlap: int = 64,
 ):
     if config is not None:
         preview_file = config.preview_file if preview_file is None else preview_file
@@ -1388,6 +1423,8 @@ def dream_video_file(
             octaves = getattr(config, "octaves", 1)
         if octave_scale is None:
             octave_scale = getattr(config, "octave_scale", 1.4)
+        tile_size = getattr(config, "tile_size", tile_size)
+        overlap = getattr(config, "tile_overlap", overlap)
     if octaves is None:
         octaves = 1
     if octave_scale is None:
@@ -1495,6 +1532,8 @@ def dream_video_file(
             "seed": seed,
             "octaves": octaves,
             "octave_scale": octave_scale,
+            "tile_size": tile_size,
+            "tile_overlap": overlap,
         }
         _check_resume_compatible(
             frames_dir,
@@ -1534,6 +1573,8 @@ def dream_video_file(
     }
     meta_kwargs["octaves"] = octaves
     meta_kwargs["octave_scale"] = octave_scale
+    meta_kwargs["tile_size"] = tile_size
+    meta_kwargs["tile_overlap"] = overlap
 
     frame_idx = 0
     keep_temp = False
@@ -1621,6 +1662,8 @@ def dream_video_file(
                     guide_features=guide_features,
                     target_class=target_class,
                     note=octave_note,
+                    tile_size=tile_size,
+                    overlap=overlap,
                 )
 
                 prev_dreamed = cur_img.detach()
@@ -2076,6 +2119,19 @@ def build_cli_parser() -> argparse.ArgumentParser:
         default=None,
         help="max random shift per iteration (default: 32)",
     )
+    ap.add_argument(
+        "--tile-size",
+        type=int,
+        default=0,
+        help="tile size in pixels for gradient ascent (0 = disabled / full image, default: 0; "
+        "e.g. 512 or 768 to dream ultra-high-resolution images with bounded VRAM)",
+    )
+    ap.add_argument(
+        "--tile-overlap",
+        type=int,
+        default=64,
+        help="overlap in pixels between adjacent tiles when tiling is enabled (default: 64)",
+    )
     ap.add_argument("--out", default="out", help="output directory")
     ap.add_argument("--name", default=None, help="output filename stem")
     ap.add_argument("--frames", action="store_true", help="save every iteration as a frame")
@@ -2318,6 +2374,20 @@ def _resolve_and_validate_args(
         raise SystemExit(f"Error: --jitter must be >= 0, got {args.jitter}")
     if args.size < 0:
         raise SystemExit(f"Error: --size must be >= 0, got {args.size}")
+    if args.tile_size < 0:
+        raise SystemExit(f"Error: --tile-size must be >= 0, got {args.tile_size}")
+    if args.tile_overlap < 0:
+        raise SystemExit(f"Error: --tile-overlap must be >= 0, got {args.tile_overlap}")
+    if args.tile_size > 0:
+        model_min = MODEL_REGISTRY[model_key]["min_size"]
+        if args.tile_size < model_min:
+            raise SystemExit(
+                f"Error: --tile-size ({args.tile_size}) must be at least {model_min}px for model '{model_key}'."
+            )
+        if args.tile_overlap >= args.tile_size:
+            raise SystemExit(
+                f"Error: --tile-overlap ({args.tile_overlap}) must be less than --tile-size ({args.tile_size})."
+            )
     if args.encode_frames:
         for _flag in ("zoom", "video", "timelapse", "frames", "frames_only"):
             if getattr(args, _flag):
@@ -2617,11 +2687,16 @@ def _release_device_memory(device: str) -> None:
         pass
 
 
-def _oom_message(device: str, model_key: str, working_size: int | None) -> str:
+def _oom_message(
+    device: str,
+    model_key: str,
+    working_size: int | None,
+    tile_size: int = 0,
+) -> str:
     """Actionable advice for an out-of-memory failure."""
     lines = [f"Error: the {device.upper()} ran out of memory."]
+    floor = MODEL_MIN_SIZE.get(model_key, 0)
     if working_size and working_size > 0:
-        floor = MODEL_MIN_SIZE.get(model_key, 0)
         suggested = max(floor, int(working_size * 0.75) // 32 * 32)
         if suggested < working_size:
             lines.append(
@@ -2629,6 +2704,17 @@ def _oom_message(device: str, model_key: str, working_size: int | None) -> str:
             )
     else:
         lines.append("  - Lower the resolution with --size (e.g. --size 512).")
+    if tile_size > 0:
+        smaller_tile = max(max(128, floor), (tile_size // 2) // 64 * 64)
+        if smaller_tile < tile_size:
+            lines.append(
+                f"  - Use a smaller tile size: this run used --tile-size {tile_size}, "
+                f"try --tile-size {smaller_tile}."
+            )
+    elif not working_size or working_size > 512:
+        lines.append(
+            "  - Enable tiled ascent to bound peak memory at high resolution (e.g. --tile-size 512)."
+        )
     lines.append("  - Use fewer target layers, or a lighter model (googlenet).")
     lines.append("  - Close other GPU-heavy apps, or run on the CPU with --cpu (slow).")
     return "\n".join(lines)
@@ -2817,6 +2903,8 @@ def _execute_image_plan(
                 seed=image_seed,
                 octaves=args.octaves,
                 octave_scale=args.octave_scale,
+                tile_size=args.tile_size,
+                tile_overlap=args.tile_overlap,
             )
 
             if args.zoom:
@@ -2878,6 +2966,8 @@ def _execute_image_plan(
                         target_class=class_id,
                         preview_file=args.preview_file,
                         clear_frames=args.clear_frames,
+                        tile_size=args.tile_size,
+                        overlap=args.tile_overlap,
                     )
                 except OSError as exc:
                     print(f"Error: could not save frames: {exc}", file=sys.stderr)
@@ -2930,7 +3020,12 @@ def _execute_image_plan(
         except (RuntimeError, ValueError, OSError) as exc:
             if _is_oom_error(exc):
                 print(
-                    _oom_message(device, model_key, _working_size(args, img)),
+                    _oom_message(
+                        device,
+                        model_key,
+                        _working_size(args, img),
+                        tile_size=getattr(args, "tile_size", 0),
+                    ),
                     file=sys.stderr,
                 )
             else:

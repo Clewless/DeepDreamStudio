@@ -30,6 +30,8 @@ def test_save_and_load_round_trip(tmp_path, monkeypatch) -> None:
             "mode": "Dream Video",
             "single_image_iters": 42,
             "jitter": 0,
+            "tile_size": 768,
+            "tile_overlap": 96,
             "guide_path": "C:/images/guide.png",
             "target_class": "pizza",
         }
@@ -41,6 +43,8 @@ def test_save_and_load_round_trip(tmp_path, monkeypatch) -> None:
     assert loaded["mode"] == "Dream Video"
     assert loaded["single_image_iters"] == 42
     assert loaded["jitter"] == 0
+    assert loaded["tile_size"] == 768
+    assert loaded["tile_overlap"] == 96
     assert loaded["guide_path"] == "C:/images/guide.png"
     assert loaded["target_class"] == "pizza"
     assert "unknown" not in json.loads(path.read_text(encoding="utf-8"))

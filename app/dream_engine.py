@@ -116,7 +116,205 @@ def activation_loss(acts: Mapping[str, Tensor], guide_features: GuideFeatures | 
 
 
 def resize(t: Tensor, size: Sequence[int]) -> Tensor:
-    return F.interpolate(t, size=list(size), mode="bilinear", align_corners=False, antialias=True)
+    size_list = list(size)
+    if t.device.type == "mps":
+        try:
+            return F.interpolate(
+                t, size=size_list, mode="bilinear", align_corners=False, antialias=True
+            )
+        except (NotImplementedError, RuntimeError):
+            return F.interpolate(
+                t.cpu(), size=size_list, mode="bilinear", align_corners=False, antialias=True
+            ).to(t.device)
+    return F.interpolate(t, size=size_list, mode="bilinear", align_corners=False, antialias=True)
+
+
+def tile_coords(length: int, tile_size: int, overlap: int = 64) -> list[int]:
+    """Generate 1D tile start positions ensuring complete coverage up to length."""
+    if length <= tile_size:
+        return [0]
+    stride = max(1, tile_size - overlap)
+    coords = list(range(0, length - tile_size, stride))
+    last = length - tile_size
+    if not coords or coords[-1] != last:
+        coords.append(last)
+    return coords
+
+
+def _cosine_taper_1d(
+    length: int,
+    ramp: int,
+    dtype: torch.dtype = torch.float32,
+    device: Device = "cpu",
+    min_weight: float = 0.05,
+) -> Tensor:
+    """1D window with 1.0 in the center and cosine tapering at the margins."""
+    effective_ramp = min(ramp, length // 2)
+    if effective_ramp <= 0:
+        return torch.ones(length, dtype=dtype, device=device)
+    t = torch.linspace(0.0, math.pi, effective_ramp, dtype=dtype, device=device)
+    half_hann = 0.5 * (1.0 - torch.cos(t))
+    ramp_up = half_hann * (1.0 - min_weight) + min_weight
+    ramp_down = torch.flip(ramp_up, dims=(0,))
+    middle_len = length - 2 * effective_ramp
+    if middle_len > 0:
+        middle = torch.ones(middle_len, dtype=dtype, device=device)
+        return torch.cat([ramp_up, middle, ramp_down])
+    return torch.cat([ramp_up, ramp_down])
+
+
+def make_tile_window(
+    th: int,
+    tw: int,
+    overlap: int = 64,
+    taper_y: bool = True,
+    taper_x: bool = True,
+    dtype: torch.dtype = torch.float32,
+    device: Device = "cpu",
+    min_weight: float = 0.05,
+) -> Tensor:
+    """Construct a 2D blend window for tile accumulation."""
+    if taper_y:
+        wy = _cosine_taper_1d(th, overlap, dtype=dtype, device=device, min_weight=min_weight)
+    else:
+        wy = torch.ones(th, dtype=dtype, device=device)
+    if taper_x:
+        wx = _cosine_taper_1d(tw, overlap, dtype=dtype, device=device, min_weight=min_weight)
+    else:
+        wx = torch.ones(tw, dtype=dtype, device=device)
+    return (wy[:, None] * wx[None, :]).unsqueeze(0).unsqueeze(0)
+
+
+def tiled_gradient_ascent(
+    model: nn.Module,
+    model_key: str,
+    img: Tensor,
+    targets: Collection[str],
+    lr: float,
+    jitter: int,
+    tile_size: int,
+    overlap: int = 64,
+    guide_features: GuideFeatures | None = None,
+    target_class: int | None = None,
+    *,
+    layer_capture: LayerCapture = run_to_layers,
+    full_capture: FullCapture = forward_with_activations,
+) -> tuple[Tensor, float]:
+    """Perform one tiled ascent step with bounded peak activation memory."""
+    if not targets and target_class is None:
+        raise ValueError("Error: No layer targets or class target specified.")
+    if tile_size <= 0:
+        raise ValueError(f"Error: tile_size must be > 0, got {tile_size}")
+    if overlap < 0:
+        raise ValueError(f"Error: overlap must be >= 0, got {overlap}")
+    if overlap >= tile_size:
+        raise ValueError(f"Error: overlap ({overlap}) must be less than tile_size ({tile_size}).")
+
+    _, _, h, w = img.shape
+    th = min(h, tile_size)
+    tw = min(w, tile_size)
+
+    validate_input_size(th, tw, model_key, what="Tile size")
+
+    if h <= tile_size and w <= tile_size:
+        return gradient_ascent(
+            model,
+            model_key,
+            img,
+            targets,
+            lr,
+            jitter,
+            guide_features=guide_features,
+            target_class=target_class,
+            layer_capture=layer_capture,
+            full_capture=full_capture,
+        )
+
+    sx = sy = 0
+    if jitter:
+        sx, sy = random.randint(-jitter, jitter), random.randint(-jitter, jitter)
+        img = torch.roll(img, shifts=(sx, sy), dims=(2, 3))
+
+    y_coords = tile_coords(h, th, overlap)
+    x_coords = tile_coords(w, tw, overlap)
+
+    window = make_tile_window(
+        th,
+        tw,
+        overlap=overlap,
+        taper_y=len(y_coords) > 1,
+        taper_x=len(x_coords) > 1,
+        dtype=img.dtype,
+        device=img.device,
+    )
+
+    grad_accum = torch.zeros_like(img)
+    weight_accum = torch.zeros((1, 1, h, w), dtype=img.dtype, device=img.device)
+    total_loss = 0.0
+
+    for y in y_coords:
+        for x in x_coords:
+            tile = img[:, :, y : y + th, x : x + tw].detach().clone().requires_grad_(True)
+            grad: Tensor | None = None
+            tile_loss = 0.0
+
+            if targets and target_class is not None:
+                acts, logits = full_capture(model, tile, targets)
+                layer_loss = activation_loss(acts, guide_features)
+                class_loss = logits[0, target_class]
+                grad_layer = torch.autograd.grad(layer_loss, tile, retain_graph=True)[0]
+                grad_class = torch.autograd.grad(class_loss, tile)[0]
+                grad = grad_layer / (grad_layer.abs().mean() + 1e-8) + grad_class / (
+                    grad_class.abs().mean() + 1e-8
+                )
+                tile_loss = float(layer_loss.detach() + class_loss.detach())
+            elif targets:
+                acts = layer_capture(model, model_key, tile, targets)
+                layer_loss = activation_loss(acts, guide_features)
+                layer_loss.backward()
+                grad = tile.grad
+                tile_loss = float(layer_loss.detach())
+            elif target_class is not None:
+                logits = model(tile)
+                class_loss = logits[0, target_class]
+                class_loss.backward()
+                grad = tile.grad
+                tile_loss = float(class_loss.detach())
+
+            if grad is None:
+                raise RuntimeError(
+                    "Gradient was None during ascent: the computational "
+                    "graph is disconnected (no path from loss to input)."
+                )
+            if not bool(torch.isfinite(grad).all()):
+                raise RuntimeError("Gradient was NaN/Inf during ascent: try a lower --lr.")
+
+            grad_accum[:, :, y : y + th, x : x + tw] += grad.detach() * window
+            weight_accum[:, :, y : y + th, x : x + tw] += window
+            total_loss += tile_loss
+
+            del tile, grad
+
+    # Tiles overlap, so summing their losses double-counts shared regions.
+    # Scale by the total tile footprint relative to the image area so the
+    # reported loss stays comparable to a single non-tiled ascent step.
+    area_factor = len(y_coords) * len(x_coords) * th * tw / (h * w)
+    total_loss /= area_factor
+
+    with torch.no_grad():
+        weight_accum = weight_accum.clamp(min=1e-5)
+        grad_combined = grad_accum / weight_accum
+        if not bool(torch.isfinite(grad_combined).all()):
+            raise RuntimeError("Gradient was NaN/Inf during ascent: try a lower --lr.")
+        grad_combined = grad_combined / (grad_combined.abs().mean() + 1e-8)
+        img = img + lr * grad_combined
+        for c in range(3):
+            img[:, c] = img[:, c].clamp(-MEAN[c] / STD[c], (1 - MEAN[c]) / STD[c])
+        img = img.detach()
+        if jitter:
+            img = torch.roll(img, shifts=(-sx, -sy), dims=(2, 3))
+
+    return img, total_loss
 
 
 def gradient_ascent(
@@ -129,10 +327,29 @@ def gradient_ascent(
     guide_features: GuideFeatures | None = None,
     target_class: int | None = None,
     *,
+    tile_size: int = 0,
+    overlap: int = 64,
     layer_capture: LayerCapture = run_to_layers,
     full_capture: FullCapture = forward_with_activations,
 ) -> tuple[Tensor, float]:
     """Perform one detached, normalized ascent step without mutating the input."""
+    if tile_size < 0:
+        raise ValueError(f"Error: tile_size must be >= 0, got {tile_size}")
+    if tile_size > 0 and (img.shape[2] > tile_size or img.shape[3] > tile_size):
+        return tiled_gradient_ascent(
+            model,
+            model_key,
+            img,
+            targets,
+            lr,
+            jitter,
+            tile_size,
+            overlap=overlap,
+            guide_features=guide_features,
+            target_class=target_class,
+            layer_capture=layer_capture,
+            full_capture=full_capture,
+        )
     if not targets and target_class is None:
         raise ValueError("Error: No layer targets or class target specified.")
     sx = sy = 0
@@ -284,6 +501,8 @@ def deepdream(
     guide_features: GuideFeatures | None = None,
     target_class: int | None = None,
     *,
+    tile_size: int = 0,
+    overlap: int = 64,
     callbacks: DreamCallbacks | None = None,
     step: AscentStep | None = None,
 ) -> Tensor:
@@ -307,6 +526,12 @@ def deepdream(
         raise ValueError(f"Error: lr must be > 0, got {lr}")
     if jitter < 0:
         raise ValueError(f"Error: jitter must be >= 0, got {jitter}")
+    if tile_size < 0:
+        raise ValueError(f"Error: tile_size must be >= 0, got {tile_size}")
+    if overlap < 0:
+        raise ValueError(f"Error: overlap must be >= 0, got {overlap}")
+    if tile_size > 0 and overlap >= tile_size:
+        raise ValueError(f"Error: overlap ({overlap}) must be less than tile_size ({tile_size}).")
     validate_input_size(img.shape[2], img.shape[3], model_key)
     if iterations > 0:
         _validate_guide_features(guide_features, targets)
@@ -325,12 +550,19 @@ def deepdream(
             jitter,
             guide_features=guide_features,
             target_class=target_class,
+            tile_size=tile_size,
+            overlap=overlap,
         )
 
     ascent = step if step is not None else default_step
     requested_octaves = num_octaves
     model_spec = MODEL_REGISTRY.get(model_key)
     model_min = model_spec["min_size"] if model_spec is not None else MIN_OCTAVE_SIZE
+    if tile_size > 0 and model_min and tile_size < model_min:
+        raise ValueError(
+            f"Error: tile_size ({tile_size}) is too small; model '{model_key}' "
+            f"needs at least {model_min}px."
+        )
     effective_min_octave = max(MIN_OCTAVE_SIZE, model_min)
     effective_target_base = max(TARGET_BASE_SIZE, model_min)
     num_octaves = plan_octaves(
@@ -365,6 +597,15 @@ def deepdream(
     )
     if note and observer.note is not None:
         observer.note(note)
+    if tile_size > 0:
+        tiled_count = sum(
+            1 for o in octaves_cpu if o.shape[2] > tile_size or o.shape[3] > tile_size
+        )
+        if tiled_count > 0 and observer.note is not None:
+            observer.note(
+                f"tiling enabled: tile_size={tile_size}px, overlap={overlap}px "
+                f"({tiled_count}/{len(octaves_cpu)} octaves tiled)"
+            )
 
     detail_cpu = torch.zeros_like(octaves_cpu[0])
     img_w = None

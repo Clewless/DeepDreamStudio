@@ -1583,6 +1583,11 @@ class _SliderRow:
         )
         self.minus_btn.grid(row=1, column=0, padx=(0, 6), sticky="w")
 
+        init_val = var.get()
+        clamped_init = max(self._min_val, min(self._max_val, init_val))
+        if clamped_init != init_val:
+            var.set(int(round(clamped_init)) if is_int else clamped_init)
+
         self.val_label = ModernLabel(
             self.frame,
             anchor="e",
@@ -1598,7 +1603,11 @@ class _SliderRow:
             to=1.0,
             command=self._on_slider_change,
         )
-        self.sl.set(self.to_t(var.get()))
+        self._updating = True
+        try:
+            self.sl.set(self.to_t(var.get()))
+        finally:
+            self._updating = False
         self.sl.grid(row=1, column=1, sticky="ew", padx=0, pady=(2, 0))
 
         self.plus_btn = ModernButton(
@@ -1652,18 +1661,23 @@ class _SliderRow:
 
     def refresh(self):
         """Sync slider position and value label from the current var value."""
+        self._updating = True
         try:
             v = self.var.get()
             self.sl.set(self.to_t(v))
             self.val_label.configure(text=_fmt_slider_value(v, self.is_int))
         except tk.TclError:
             pass
+        finally:
+            self._updating = False
 
     def dispose(self):
         """Detach the var trace so the row can't fire during/after teardown."""
         self._trace_id = _detach_var_trace(self.var, self._trace_id)
 
     def _on_slider_change(self, t):
+        if self._updating:
+            return
         self._updating = True
         try:
             v = self.to_val(t)
@@ -1675,12 +1689,15 @@ class _SliderRow:
     def _sync_from_var(self, *args):
         if self._updating:
             return
+        self._updating = True
         try:
             v = self.var.get()
             self.sl.set(self.to_t(v))
             self.val_label.configure(text=_fmt_slider_value(v, self.is_int))
         except tk.TclError:
             pass
+        finally:
+            self._updating = False
 
     def _on_enter(self, e=None):
         self.gui._active_hover_nudge = self.nudge
